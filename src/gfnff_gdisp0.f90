@@ -259,7 +259,7 @@ end subroutine get_atomic_c6
 
 !> calculate atomic dispersion coefficients and their derivatives w.r.t.
 !  the coordination number.
-subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6, dc6dcn)
+subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
    use disp_dftd3param, only : get_c6
    type(TDispersionData), intent(in) :: dispm
    !> Nr. of atoms (without periodic images)
@@ -271,11 +271,11 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6, dc6dcn)
    !> derivative of the weighting function w.r.t. the coordination number
    real(wp), intent(in) :: gwdcn(:, :)
    !> C6 coefficients for all atom pairs.
-   real(wp), intent(out) :: c6(:, :)
+   real(wp), intent(out) :: c6p(:)   !> c6(i,j) at j+i*(i-1)/2, j <= i
    !> derivative of the C6 w.r.t. the coordination number
-   real(wp), intent(out) :: dc6dcn(:, :)
+   real(wp), intent(out) :: dc6ip(:), dc6jp(:) !> dc6(i,j)/dcn(i) and dc6(i,j)/dcn(j), same order
 
-   integer :: iat, jat, ati, atj, iref, jref, nel, iel, ni
+   integer :: iat, jat, ati, atj, iref, jref, nel, iel, ni, ij
    real(wp) :: dc6, dc6dcni, dc6dcnj, gwi, dgwi
    integer :: elof(118), elz(118)
    real(wp), allocatable :: u(:, :, :), ud(:, :, :)
@@ -326,10 +326,10 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6, dc6dcn)
             dc6dcni = dc6dcni + dgwi * u(iref, jat, iel)
             dc6dcnj = dc6dcnj + gwi * ud(iref, jat, iel)
          end do
-         c6(iat, jat) = dc6
-         c6(jat, iat) = dc6
-         dc6dcn(iat, jat) = dc6dcni
-         dc6dcn(jat, iat) = dc6dcnj
+         ij = jat+iat*(iat-1)/2
+         c6p(ij) = dc6
+         dc6ip(ij) = dc6dcni
+         dc6jp(ij) = dc6dcnj
       end do
    end do
 end subroutine get_atomic_c6_d4
@@ -363,23 +363,23 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp) :: dE, dG(3), disp, ddisp
 
    real(wp), allocatable :: gw(:, :), dgwdcn(:, :)
-   real(wp), allocatable :: c6(:, :), dc6dcn(:, :)
+   real(wp), allocatable :: c6p(:), dc6ip(:), dc6jp(:)
    real(wp), allocatable :: energies(:), dEdcn(:)
 
    max_ref = maxval(dispm%nref(at))
-   allocate(gw(max_ref, nat), dgwdcn(max_ref, nat), c6(nat, nat), &
-      &     dc6dcn(nat, nat), energies(nat), dEdcn(nat), source=0.0_wp)
+   allocate(gw(max_ref, nat), dgwdcn(max_ref, nat), c6p(nat*(nat+1)/2), &
+      &     dc6ip(nat*(nat+1)/2), dc6jp(nat*(nat+1)/2), energies(nat), dEdcn(nat), source=0.0_wp)
 
    call weight_references_d4(dispm, nat, at, weighting_factor, cn, gw, dgwdcn)
 
    !gw = gw*zeta_scale
    !dgwdcn = dgwdcn*zeta_scale
-   call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6, dc6dcn)
+   call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6p, dc6ip, dc6jp)
 
    !$omp parallel do default(none) schedule(static) &
    !$omp reduction(+:energies, gradient, dEdcn) &
-   !$omp shared(at, xyz, npair, pairlist, zeta_scale, dispscale, radii, r4r2, c6, &
-   !$omp&       dc6dcn) &
+   !$omp shared(at, xyz, npair, pairlist, zeta_scale, dispscale, radii, r4r2, c6p, &
+   !$omp&       dc6ip, dc6jp) &
    !$omp private(ij, img, iat, jat, ati, atj, r2, rij, r4r2ij, r0, t6, t8, t10, &
    !$omp&        d6, d8, d10, disp, ddisp, dE, dG)
    do img = 1, npair
@@ -392,7 +392,7 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
       r2 = sum(rij**2)
 
       r4r2ij = 3*r4r2(ati)*r4r2(atj)
-      r0 = radii(lin(ati, atj))
+      r0 = radii(min(ati, atj)+max(ati, atj)*(max(ati, atj)-1)/2) !> radii(lin(ati, atj))
 
       t6 = 1._wp/(r2**3+r0**3)
       t8 = 1._wp/(r2**4+r0**4)
@@ -403,16 +403,16 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
       disp = (t6 + 2*r4r2ij*t8) * zeta_scale(ij)*dispscale
       ddisp= (d6 + 2*r4r2ij*d8) * zeta_scale(ij)*dispscale
 
-      dE = -c6(iat, jat)*disp * 0.5_wp
-      dG = -c6(iat, jat)*ddisp*rij
+      dE = -c6p(ij)*disp * 0.5_wp
+      dG = -c6p(ij)*ddisp*rij
       !> (the virial, sigma += spread(dG,1,3)*spread(rij,2,3)/2, is not needed here;
       !>  computing it cost two temporary arrays per pair)
 
       energies(iat) = energies(iat) + dE
-      dEdcn(iat) = dEdcn(iat) - dc6dcn(iat, jat) * disp
+      dEdcn(iat) = dEdcn(iat) - dc6ip(ij) * disp
       if (iat /= jat) then
          energies(jat) = energies(jat) + dE
-         dEdcn(jat) = dEdcn(jat) - dc6dcn(jat, iat) * disp
+         dEdcn(jat) = dEdcn(jat) - dc6jp(ij) * disp
          gradient(:, iat) = gradient(:, iat) + dG
          gradient(:, jat) = gradient(:, jat) - dG
       endif
