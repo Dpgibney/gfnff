@@ -140,6 +140,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: sqrab(:),srab(:)
     real(wp),allocatable :: g5tmp(:,:)
     integer,allocatable :: d3list(:,:)
+    integer :: ihbt,nhbt,hbtouch(23) !> atoms touched by an HB term: A, B, H, neighbours of B
     !type(tb_timer) :: timer
     real(wp) :: dispthr,cnthr,repthr,hbthr1,hbthr2
 
@@ -549,9 +550,13 @@ contains  !> MODULE PROCEDURES START HERE
     end if
 
     if (nlist%nhb2 .gt. 0) then
+      !> g5tmp is kept zero between terms. abhgfnff_eg2_rnr and abhgfnff_eg2new write
+      !> only A, B, H and the neighbours of B (j, k, l, nb(:,k)), so only those entries
+      !> are added to g and reset; abhgfnff_eg3 is added and reset in full.
+      g5tmp = 0.0_wp
       !$omp parallel do default(none) reduction(+:ehb, g) &
       !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
-      !$omp private(i, j, k, l, etmp, g5tmp)
+      !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch) firstprivate(g5tmp)
       do i = 1,nlist%nhb2
         j = nlist%hblist2(1,i)
         k = nlist%hblist2(2,i)
@@ -560,20 +565,33 @@ contains  !> MODULE PROCEDURES START HERE
         if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and.at(topo%nb(1,k)) .eq. 6) then
           call abhgfnff_eg3(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
              & etmp,g5tmp,param,topo)
+          g = g+g5tmp
+          g5tmp = 0.0_wp
           !Nitro case R-N=O...H_A
         else if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and.at(topo%nb(1,k)) .eq. 7) then
           call abhgfnff_eg3(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
              & etmp,g5tmp,param,topo)
-          !N hetero aromat
-        else if (at(k) .eq. 7.and.topo%nb(20,k) .eq. 2) then
-          call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
-             & etmp,g5tmp,param,topo)
+          g = g+g5tmp
+          g5tmp = 0.0_wp
         else
-          !Default
-          call abhgfnff_eg2new(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
-             & etmp,g5tmp,param,topo)
+          if (at(k) .eq. 7.and.topo%nb(20,k) .eq. 2) then
+            !N hetero aromat
+            call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
+               & etmp,g5tmp,param,topo)
+          else
+            !Default
+            call abhgfnff_eg2new(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
+               & etmp,g5tmp,param,topo)
+          end if
+          hbtouch(1:3) = [j,k,l]
+          nhbt = 3+topo%nb(20,k)
+          hbtouch(4:nhbt) = topo%nb(1:topo%nb(20,k),k)
+          do ihbt = 1,nhbt
+            if (any(hbtouch(1:ihbt-1) .eq. hbtouch(ihbt))) cycle
+            g(1:3,hbtouch(ihbt)) = g(1:3,hbtouch(ihbt))+g5tmp(1:3,hbtouch(ihbt))
+            g5tmp(1:3,hbtouch(ihbt)) = 0.0_wp
+          end do
         end if
-        g = g+g5tmp
         ehb = ehb+etmp
       end do
       !$omp end parallel do
@@ -1605,7 +1623,8 @@ contains  !> MODULE PROCEDURES START HERE
     p_bh = 1.d0+param%hbabmix
     p_ab = -param%hbabmix
 
-    gdr = 0
+    !> gdr is zero on entry (kept so by the caller); only A, B, H and the neighbours
+    !> of B are written
     energy = 0
 
     call hbonds(A,B,ca,cb,param,topo)
@@ -1847,7 +1866,8 @@ contains  !> MODULE PROCEDURES START HERE
     p_bh = 1.d0+param%hbabmix
     p_ab = -param%hbabmix
 
-    gdr = 0
+    !> gdr is zero on entry (kept so by the caller); only A, B, H and the neighbours
+    !> of B are written
     energy = 0
     vector = 0
     lp_dist = 0.50-0.018*param%repz(at(B))
