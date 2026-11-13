@@ -251,7 +251,7 @@ contains  !> MODULE PROCEDURES START HERE
         ati = at(iat)
         atj = at(jat)
         rab = srab(ij)
-        t16 = r2**0.75
+        t16 = rab*sqrt(rab) !> r2**0.75, without a pow() call
         t19 = t16*t16
         t8 = t16*topo%alphanb(ij)
         t26 = exp(-t8)*param%repz(ati)*param%repz(atj)*param%repscaln
@@ -425,7 +425,7 @@ contains  !> MODULE PROCEDURES START HERE
         atj = at(jat)
         alpha = sqrt(param%repa(ati)*param%repa(atj))
         repab = param%repz(ati)*param%repz(atj)*param%repscalb
-        t16 = r2**0.75d0
+        t16 = rab*sqrt(rab) !> r2**0.75, without a pow() call
         t19 = t16*t16
         t26 = exp(-alpha*t16)*repab
         erep = erep+t26/rab !energy
