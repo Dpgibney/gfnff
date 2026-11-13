@@ -275,26 +275,56 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6, dc6dcn)
    !> derivative of the C6 w.r.t. the coordination number
    real(wp), intent(out) :: dc6dcn(:, :)
 
-   integer :: iat, jat, ati, atj, iref, jref
-   real(wp) :: refc6, dc6, dc6dcni, dc6dcnj
+   integer :: iat, jat, ati, atj, iref, jref, nel, iel, ni
+   real(wp) :: dc6, dc6dcni, dc6dcnj, gwi, dgwi
+   integer :: elof(118), elz(118)
+   real(wp), allocatable :: u(:, :, :), ud(:, :, :)
 
-   c6 = 0.0_wp
-   dc6dcn = 0.0_wp
+   !> c6(i,j) = sum_{iref,jref} gw(iref,i) c6ref(iref,jref,Z_i,Z_j) gw(jref,j). The inner
+   !> sum over jref depends on atom j and on the element of atom i only, so it is done
+   !> once per atom and element present (u, and ud with dgw/dcn instead of gw):
+   !> O(nat * nelements * nref**2 + nat**2 * nref) instead of O(nat**2 * nref**2).
+   nel = 0
+   elof = 0
+   do iat = 1, nat
+      if (elof(atoms(iat)) == 0) then
+         nel = nel + 1
+         elof(atoms(iat)) = nel
+         elz(nel) = atoms(iat)
+      end if
+   end do
+   allocate(u(size(gwvec, 1), nat, nel), ud(size(gwvec, 1), nat, nel))
+   do jat = 1, nat
+      atj = atoms(jat)
+      do iel = 1, nel
+         ati = elz(iel)
+         do iref = 1, dispm%nref(ati)
+            dc6 = 0.0_wp
+            dc6dcnj = 0.0_wp
+            do jref = 1, dispm%nref(atj)
+               dc6 = dc6 + dispm%c6(iref, jref, ati, atj) * gwvec(jref, jat)
+               dc6dcnj = dc6dcnj + dispm%c6(iref, jref, ati, atj) * gwdcn(jref, jat)
+            end do
+            u(iref, jat, iel) = dc6
+            ud(iref, jat, iel) = dc6dcnj
+         end do
+      end do
+   end do
 
    do iat = 1, nat
       ati = atoms(iat)
+      iel = elof(ati)
+      ni = dispm%nref(ati)
       do jat = 1, iat
-         atj = atoms(jat)
          dc6 = 0.0_wp
          dc6dcni = 0.0_wp
          dc6dcnj = 0.0_wp
-         do iref = 1, dispm%nref(ati)
-            do jref = 1, dispm%nref(atj)
-               refc6 = dispm%c6(iref, jref, ati, atj)
-               dc6 = dc6 + gwvec(iref, iat) * gwvec(jref, jat) * refc6
-               dc6dcni = dc6dcni + gwdcn(iref, iat) * gwvec(jref, jat) * refc6
-               dc6dcnj = dc6dcnj + gwvec(iref, iat) * gwdcn(jref, jat) * refc6
-            end do
+         do iref = 1, ni
+            gwi = gwvec(iref, iat)
+            dgwi = gwdcn(iref, iat)
+            dc6 = dc6 + gwi * u(iref, jat, iel)
+            dc6dcni = dc6dcni + dgwi * u(iref, jat, iel)
+            dc6dcnj = dc6dcnj + gwi * ud(iref, jat, iel)
          end do
          c6(iat, jat) = dc6
          c6(jat, iat) = dc6
