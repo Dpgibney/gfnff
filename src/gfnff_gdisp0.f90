@@ -325,13 +325,12 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
 
    real(wp), intent(inout) :: energy
    real(wp), intent(inout) :: gradient(:, :)
-   real(wp) :: sigma(3, 3)
 
    integer :: max_ref
    integer :: iat, jat, ati, atj, ij, img
 
    real(wp) :: r4r2ij, r0, rij(3), r2, t6, t8, t10, d6, d8, d10
-   real(wp) :: dE, dG(3), dS(3, 3), disp, ddisp
+   real(wp) :: dE, dG(3), disp, ddisp
 
    real(wp), allocatable :: gw(:, :), dgwdcn(:, :)
    real(wp), allocatable :: c6(:, :), dc6dcn(:, :)
@@ -348,11 +347,11 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6, dc6dcn)
 
    !$omp parallel do default(none) schedule(runtime) &
-   !$omp reduction(+:energies, gradient, sigma, dEdcn) &
+   !$omp reduction(+:energies, gradient, dEdcn) &
    !$omp shared(at, xyz, npair, pairlist, zeta_scale, dispscale, radii, r4r2, c6, &
    !$omp&       dc6dcn) &
    !$omp private(ij, img, iat, jat, ati, atj, r2, rij, r4r2ij, r0, t6, t8, t10, &
-   !$omp&        d6, d8, d10, disp, ddisp, dE, dG, dS)
+   !$omp&        d6, d8, d10, disp, ddisp, dE, dG)
    do img = 1, npair
       iat = pairlist(1, img)
       jat = pairlist(2, img)
@@ -376,17 +375,16 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
 
       dE = -c6(iat, jat)*disp * 0.5_wp
       dG = -c6(iat, jat)*ddisp*rij
-      dS = spread(dG, 1, 3) * spread(rij, 2, 3) * 0.5_wp
+      !> (the virial, sigma += spread(dG,1,3)*spread(rij,2,3)/2, is not needed here;
+      !>  computing it cost two temporary arrays per pair)
 
       energies(iat) = energies(iat) + dE
       dEdcn(iat) = dEdcn(iat) - dc6dcn(iat, jat) * disp
-      sigma = sigma + dS
       if (iat /= jat) then
          energies(jat) = energies(jat) + dE
          dEdcn(jat) = dEdcn(jat) - dc6dcn(jat, iat) * disp
          gradient(:, iat) = gradient(:, iat) + dG
          gradient(:, jat) = gradient(:, jat) - dG
-         sigma = sigma + dS
       endif
 
    enddo
