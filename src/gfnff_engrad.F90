@@ -132,7 +132,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) ::  repab,t16,t19,t26,t27,xa,ya,za,cosa,de,t28
     real(wp) ::  gammij,eesinf,etmp,phi
     real(wp) ::  rn,dr,g3tmp(3,3),g4tmp(3,4)
-    real(wp) :: rij
+    real(wp) :: rij,gacc(3)
     integer  :: cnoff(n+1),ib0,nsb
     integer,allocatable :: cnidx(:),goff(:),gidx(:),gpi(:),gpj(:)
 
@@ -245,11 +245,15 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(2,'non bonded repulsion')
+    !> The gradient of atom iat from its own row (jat < iat) is summed in gacc and added
+    !> after the row; its (private) entry is still zero then (later rows add to it as
+    !> jat), so the result is the same as adding the terms one by one. Same below (EEQ).
     !$omp parallel do default(none) reduction(+:erep, g) &
     !$omp shared(n, at, xyz, srab, sqrab, repthr, topo, param) &
-    !$omp private(iat, jat, m, ij, ati, atj, rab, r2, r3, t8, t16, t19, t26, t27)
+    !$omp private(iat, jat, m, ij, ati, atj, rab, r2, r3, t8, t16, t19, t26, t27, gacc)
     do iat = 1,n
       m = iat*(iat-1)/2
+      gacc = 0.0_wp
       do jat = 1,iat-1
         ij = m+jat
         r2 = sqrab(ij)
@@ -265,9 +269,10 @@ contains  !> MODULE PROCEDURES START HERE
         erep = erep+t26/rab !energy
         t27 = t26*(1.5d0*t8+1.0d0)/t19
         r3 = (xyz(:,iat)-xyz(:,jat))*t27
-        g(:,iat) = g(:,iat)-r3
+        gacc = gacc-r3                     !> g(:,iat) = g(:,iat)-r3
         g(:,jat) = g(:,jat)+r3
       end do
+      g(:,iat) = g(:,iat)+gacc
     end do
     !$omp end parallel do
 !      if (pr) call timer%measure(2)
@@ -334,9 +339,10 @@ contains  !> MODULE PROCEDURES START HERE
 !      if (pr) call timer%measure(6,'EEQ gradient')
     !$omp parallel do default(none) reduction (+:g) &
     !$omp shared(topo,nlist,n,sqrab,srab,eeqtmp,xyz,at) &
-    !$omp private(i,j,k,ij,r3,r2,rab,gammij,erff,dd)
+    !$omp private(i,j,k,ij,r3,r2,rab,gammij,erff,dd,gacc)
     do i = 1,n
       k = i*(i-1)/2
+      gacc = 0.0_wp
       do j = 1,i-1
         ij = k+j
         r2 = sqrab(ij)
@@ -346,9 +352,10 @@ contains  !> MODULE PROCEDURES START HERE
         dd = (2.0d0*gammij*exp(-gammij**2*r2) &
            & /(sqrtpi*r2)-erff/(rab*r2))*nlist%q(i)*nlist%q(j)
         r3 = (xyz(:,i)-xyz(:,j))*dd
-        g(:,i) = g(:,i)+r3
+        gacc = gacc+r3                     !> g(:,i) = g(:,i)+r3
         g(:,j) = g(:,j)-r3
       end do
+      g(:,i) = g(:,i)+gacc
     end do
     !$omp end parallel do
     if (.not.pr) deallocate (eeqtmp)

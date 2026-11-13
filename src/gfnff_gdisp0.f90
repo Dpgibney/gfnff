@@ -361,6 +361,8 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
 
    real(wp) :: r4r2ij, r0, rij(3), r2, t6, t8, t10, d6, d8, d10
    real(wp) :: dE, dG(3), disp, ddisp
+   integer :: irow
+   real(wp) :: eacc, dacc, gacc(3)
 
    real(wp), allocatable :: gw(:, :), dgwdcn(:, :)
    real(wp), allocatable :: c6p(:), dc6ip(:), dc6jp(:)
@@ -376,15 +378,35 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    !dgwdcn = dgwdcn*zeta_scale
    call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6p, dc6ip, dc6jp)
 
-   !$omp parallel do default(none) schedule(static) &
+   !> The pairs come row by row (iat ascending, jat < iat). The contributions to atom
+   !> iat of its own row are summed in registers (eacc, dacc, gacc) and added when the
+   !> row ends: its (private) entries are still zero then, since only later rows add
+   !> to them as jat, so the result is the same as adding them one by one.
+   !$omp parallel default(none) &
    !$omp reduction(+:energies, gradient, dEdcn) &
    !$omp shared(at, xyz, npair, pairlist, zeta_scale, dispscale, radii, r4r2, c6p, &
    !$omp&       dc6ip, dc6jp) &
    !$omp private(ij, img, iat, jat, ati, atj, r2, rij, r4r2ij, r0, t6, t8, t10, &
-   !$omp&        d6, d8, d10, disp, ddisp, dE, dG)
+   !$omp&        d6, d8, d10, disp, ddisp, dE, dG, irow, eacc, dacc, gacc)
+   irow = 0
+   eacc = 0.0_wp
+   dacc = 0.0_wp
+   gacc = 0.0_wp
+   !$omp do schedule(static)
    do img = 1, npair
       iat = pairlist(1, img)
       jat = pairlist(2, img)
+      if (iat /= irow) then
+         if (irow > 0) then
+            energies(irow) = energies(irow) + eacc
+            dEdcn(irow) = dEdcn(irow) + dacc
+            gradient(:, irow) = gradient(:, irow) + gacc
+         end if
+         irow = iat
+         eacc = 0.0_wp
+         dacc = 0.0_wp
+         gacc = 0.0_wp
+      end if
       ij = jat + iat*(iat-1)/2
       ati = at(iat)
       atj = at(jat)
@@ -408,17 +430,23 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
       !> (the virial, sigma += spread(dG,1,3)*spread(rij,2,3)/2, is not needed here;
       !>  computing it cost two temporary arrays per pair)
 
-      energies(iat) = energies(iat) + dE
-      dEdcn(iat) = dEdcn(iat) - dc6ip(ij) * disp
+      eacc = eacc + dE                        !> energies(iat) += dE
+      dacc = dacc - dc6ip(ij) * disp          !> dEdcn(iat) -= ...
       if (iat /= jat) then
          energies(jat) = energies(jat) + dE
          dEdcn(jat) = dEdcn(jat) - dc6jp(ij) * disp
-         gradient(:, iat) = gradient(:, iat) + dG
+         gacc = gacc + dG                     !> gradient(:, iat) += dG
          gradient(:, jat) = gradient(:, jat) - dG
       endif
 
    enddo
-   !$omp end parallel do
+   !$omp end do
+   if (irow > 0) then
+      energies(irow) = energies(irow) + eacc
+      dEdcn(irow) = dEdcn(irow) + dacc
+      gradient(:, irow) = gradient(:, irow) + gacc
+   end if
+   !$omp end parallel
 
    call dgemv('n', 3*nat, nat, 1.0_wp, dcndr, 3*nat, dEdcn, 1, 1.0_wp, gradient, 1)
    !call dgemv('n', 9, nat, 1.0_wp, dcndL, 9, dEdcn, 1, 1.0_wp, sigma, 1)

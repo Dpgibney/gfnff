@@ -194,30 +194,38 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(in) :: thr2
     integer,intent(out) :: cnoff(n+1)
     integer,allocatable,intent(out) :: cnidx(:)
-    integer :: b,m,k,cnt(n)
+    integer :: b,i,j,ii,nlo(n),nhi(n),plo(n),phi(n)
     real(wp) :: thr
     thr = sqrt(thr2)
-    cnt = 1
-    do b = 2,n
-      do m = 1,b-1
-        if (rab(b*(b-1)/2+m) .gt. thr) cycle
-        cnt(b) = cnt(b)+1
-        cnt(m) = cnt(m)+1
+    !> per atom: atoms below it, itself, atoms above it (ascending)
+    nlo = 0
+    nhi = 0
+    do i = 2,n
+      ii = i*(i-1)/2
+      do j = 1,i-1
+        if (rab(ii+j) .gt. thr) cycle
+        nlo(i) = nlo(i)+1
+        nhi(j) = nhi(j)+1
       end do
     end do
     cnoff(1) = 0
     do b = 1,n
-      cnoff(b+1) = cnoff(b)+cnt(b)
+      cnoff(b+1) = cnoff(b)+nlo(b)+1+nhi(b)
+      plo(b) = cnoff(b)
+      phi(b) = cnoff(b)+nlo(b)+1
     end do
     allocate (cnidx(cnoff(n+1)))
     do b = 1,n
-      k = cnoff(b)
-      do m = 1,n
-        if (m .ne. b) then
-          if (rab(max(b,m)*(max(b,m)-1)/2+min(b,m)) .gt. thr) cycle
-        end if
-        k = k+1
-        cnidx(k) = m
+      cnidx(cnoff(b)+nlo(b)+1) = b
+    end do
+    do i = 2,n
+      ii = i*(i-1)/2
+      do j = 1,i-1
+        if (rab(ii+j) .gt. thr) cycle
+        plo(i) = plo(i)+1
+        cnidx(plo(i)) = j
+        phi(j) = phi(j)+1
+        cnidx(phi(j)) = i
       end do
     end do
   end subroutine gfnff_cn_support
