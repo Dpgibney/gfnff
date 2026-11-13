@@ -26,6 +26,7 @@ module gfnff_cn
   implicit none
   private
   public :: gfnff_dlogcoord
+  public :: gfnff_cn_support
 
 !========================================================================================!
 !========================================================================================!
@@ -177,6 +178,49 @@ contains  !> MODULE PROCEDURES START HERE
     end function create_dexpCN
 
   end subroutine gfnff_dlogcoord
+
+!========================================================================================!
+
+  subroutine gfnff_cn_support(n,rab,thr2,cnoff,cnidx)
+!*****************************************************************
+!* Atoms m with a (possibly) nonzero derivative dCN(b)/dx(m) in
+!* gfnff_dlogcoord, i.e. b itself and all atoms with rab <= thr,
+!* for each atom b in ascending order: cnidx(cnoff(b)+1:cnoff(b+1))
+!* (same distance test as gfnff_dlogcoord).
+!*****************************************************************
+    implicit none
+    integer,intent(in)  :: n
+    real(wp),intent(in) :: rab(n*(n+1)/2)
+    real(wp),intent(in) :: thr2
+    integer,intent(out) :: cnoff(n+1)
+    integer,allocatable,intent(out) :: cnidx(:)
+    integer :: b,m,k,cnt(n)
+    real(wp) :: thr
+    thr = sqrt(thr2)
+    cnt = 1
+    do b = 2,n
+      do m = 1,b-1
+        if (rab(b*(b-1)/2+m) .gt. thr) cycle
+        cnt(b) = cnt(b)+1
+        cnt(m) = cnt(m)+1
+      end do
+    end do
+    cnoff(1) = 0
+    do b = 1,n
+      cnoff(b+1) = cnoff(b)+cnt(b)
+    end do
+    allocate (cnidx(cnoff(n+1)))
+    do b = 1,n
+      k = cnoff(b)
+      do m = 1,n
+        if (m .ne. b) then
+          if (rab(max(b,m)*(max(b,m)-1)/2+min(b,m)) .gt. thr) cycle
+        end if
+        k = k+1
+        cnidx(k) = m
+      end do
+    end do
+  end subroutine gfnff_cn_support
 
 end module gfnff_cn
 
