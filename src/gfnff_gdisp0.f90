@@ -376,7 +376,7 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    !dgwdcn = dgwdcn*zeta_scale
    call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6, dc6dcn)
 
-   !$omp parallel do default(none) schedule(runtime) &
+   !$omp parallel do default(none) schedule(static) &
    !$omp reduction(+:energies, gradient, dEdcn) &
    !$omp shared(at, xyz, npair, pairlist, zeta_scale, dispscale, radii, r4r2, c6, &
    !$omp&       dc6dcn) &
