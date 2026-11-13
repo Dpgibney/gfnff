@@ -26,7 +26,7 @@ module gfnff_cn
   implicit none
   private
   public :: gfnff_dlogcoord
-  public :: gfnff_cn_support
+  public :: gfnff_dlogcoord_sp
 
 !========================================================================================!
 !========================================================================================!
@@ -181,46 +181,116 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_cn_support(n,rab,thr2,cnoff,cnidx)
+  subroutine gfnff_dlogcoord_sp(n,at,xyz,rab,logCN,cnoff,cnidx,dlogCN,thr2,param)
 !*****************************************************************
-!* Atoms m with a (possibly) nonzero derivative dCN(b)/dx(m) in
-!* gfnff_dlogcoord, i.e. b itself and all atoms with rab <= thr,
-!* for each atom b in ascending order: cnidx(cnoff(b)+1:cnoff(b+1))
-!* (same distance test as gfnff_dlogcoord).
+!* As gfnff_dlogcoord, but the derivatives are stored per atom b
+!* only for the atoms of its CN support (b itself and all atoms
+!* with rab <= thr, ascending):
+!*   dlogCN(1:3,p) = d logCN(b) / d xyz(1:3,cnidx(p)),
+!*   p = cnoff(b)+1, ..., cnoff(b+1),
+!* instead of a dense 3*n*n array. The values are computed in the
+!* same order as in gfnff_dlogcoord and are identical to its
+!* nonzero elements.
 !*****************************************************************
     implicit none
+    type(TGFFData),intent(in) :: param
     integer,intent(in)  :: n
-    real(wp),intent(in) :: rab(n*(n+1)/2)
-    real(wp),intent(in) :: thr2
+    integer,intent(in)  :: at(n)
+    real(wp),intent(in)  :: xyz(3,n)
+    real(wp),intent(in)  :: rab(n*(n+1)/2)
+    real(wp),intent(out) :: logCN(n)
     integer,intent(out) :: cnoff(n+1)
     integer,allocatable,intent(out) :: cnidx(:)
-    integer :: b,m,k,cnt(n)
-    real(wp) :: thr
+    real(wp),allocatable,intent(out) :: dlogCN(:,:)
+    real(wp),intent(in)  :: thr2
+    real(wp) :: cn(n),dlogdcn(n),dself(3,n)
+    integer  :: i,j,ij,ii,b,ps
+    integer  :: nlo(n),nhi(n),plo(n),phi(n)
+    real(wp) :: r,r0,dr,rij(3),thr,erfCN,dlogdcni,dlogdcnj,derivative
+    real(wp),parameter :: kn = -7.5_wp
+    cn = 0.0_wp
+    logCN = 0.0_wp
+    nlo = 0
+    nhi = 0
     thr = sqrt(thr2)
-    cnt = 1
-    do b = 2,n
-      do m = 1,b-1
-        if (rab(b*(b-1)/2+m) .gt. thr) cycle
-        cnt(b) = cnt(b)+1
-        cnt(m) = cnt(m)+1
+    do i = 2,n
+      ii = i*(i-1)/2
+      do j = 1,i-1
+        ij = ii+j
+        r = rab(ij)
+        if (r .gt. thr) cycle
+        r0 = (param%rcov(at(i))+param%rcov(at(j)))
+        dr = (r-r0)/r0
+        erfCN = 0.5_wp*(1.0_wp+erf(kn*dr))
+        cn(i) = cn(i)+erfCN
+        cn(j) = cn(j)+erfCN
+        nlo(i) = nlo(i)+1   !> j < i in the support of i
+        nhi(j) = nhi(j)+1   !> i > j in the support of j
       end do
     end do
+    !> per atom: atoms below it, itself, atoms above it
     cnoff(1) = 0
     do b = 1,n
-      cnoff(b+1) = cnoff(b)+cnt(b)
+      cnoff(b+1) = cnoff(b)+nlo(b)+1+nhi(b)
+      plo(b) = cnoff(b)
+      phi(b) = cnoff(b)+nlo(b)+1
     end do
-    allocate (cnidx(cnoff(n+1)))
-    do b = 1,n
-      k = cnoff(b)
-      do m = 1,n
-        if (m .ne. b) then
-          if (rab(max(b,m)*(max(b,m)-1)/2+min(b,m)) .gt. thr) cycle
-        end if
-        k = k+1
-        cnidx(k) = m
+    allocate (cnidx(cnoff(n+1)),dlogCN(3,cnoff(n+1)))
+    do i = 1,n
+      dlogdcn(i) = create_dlogCN(cn(i),param)
+    end do
+    dself = 0.0_wp
+    do i = 1,n
+      ii = i*(i-1)/2
+      logCN(i) = create_logCN(cn(i),param)
+      dlogdcni = dlogdcn(i)
+      do j = 1,i-1
+        ij = ii+j
+        dlogdcnj = dlogdcn(j)
+        r = rab(ij)
+        if (r .gt. thr) cycle
+        r0 = (param%rcov(at(i))+param%rcov(at(j)))
+        derivative = create_derfCN(kn,r,r0)
+        rij = derivative*(xyz(:,j)-xyz(:,i))/r
+        dself(:,j) = dlogdcnj*rij+dself(:,j)          !> dlogCN(:,j,j) in gfnff_dlogcoord
+        phi(j) = phi(j)+1
+        cnidx(phi(j)) = i
+        dlogCN(:,phi(j)) = -dlogdcnj*rij              !> dlogCN(:,i,j)
+        plo(i) = plo(i)+1
+        cnidx(plo(i)) = j
+        dlogCN(:,plo(i)) = dlogdcni*rij               !> dlogCN(:,j,i)
+        dself(:,i) = -dlogdcni*rij+dself(:,i)         !> dlogCN(:,i,i)
       end do
     end do
-  end subroutine gfnff_cn_support
+    do b = 1,n
+      ps = cnoff(b)+nlo(b)+1
+      cnidx(ps) = b
+      dlogCN(:,ps) = dself(:,b)
+    end do
+  contains
+    pure elemental function create_logCN(cn,param) result(count)
+      type(TGFFData),intent(in) :: param
+      real(wp),intent(in) :: cn
+      real(wp) :: count
+      count = log(1+exp(param%cnmax))-log(1+exp(param%cnmax-cn))
+    end function create_logCN
+    pure elemental function create_dlogCN(cn,param) result(count)
+      type(TGFFData),intent(in) :: param
+      real(wp),intent(in) :: cn
+      real(wp) :: count
+      count = exp(param%cnmax)/(exp(param%cnmax)+exp(cn))
+    end function create_dlogCN
+    pure elemental function create_derfCN(k,r,r0) result(count)
+      real(wp),intent(in) :: k
+      real(wp),intent(in) :: r
+      real(wp),intent(in) :: r0
+      real(wp),parameter :: sqrtpi = 1.77245385091_wp
+      real(wp) :: count
+      real(wp) :: dr
+      dr = (r-r0)/r0
+      count = k/sqrtpi*exp(-k**2*dr*dr)/r0
+    end function create_derfCN
+  end subroutine gfnff_dlogcoord_sp
 
 end module gfnff_cn
 

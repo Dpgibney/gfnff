@@ -336,7 +336,7 @@ end subroutine get_atomic_c6_d4
 !========================================================================================!
 
 subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, &
-      & r4r2, weighting_factor, dispscale, cn, dcndr, energy, gradient)
+      & r4r2, weighting_factor, dispscale, cn, cnoff, cnidx, dcndr, energy, gradient)
    use disp_dftd3param
    type(TDispersionData), intent(in) :: dispm
    integer, intent(in) :: nat
@@ -351,7 +351,8 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp), intent(in) :: dispscale
    real(wp), intent(in) :: weighting_factor
    real(wp), intent(in) :: cn(:)
-   real(wp), intent(in) :: dcndr(:, :, :)
+   integer, intent(in) :: cnoff(:), cnidx(:)   !> CN derivatives per atom b on its support:
+   real(wp), intent(in) :: dcndr(:, :)         !> dcndr(:,p) = dCN(b)/dx(cnidx(p)), see gfnff_dlogcoord_sp
 
    real(wp), intent(inout) :: energy
    real(wp), intent(inout) :: gradient(:, :)
@@ -420,7 +421,12 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    enddo
    !$omp end parallel do
 
-   call dgemv('n', 3*nat, nat, 1.0_wp, dcndr, 3*nat, dEdcn, 1, 1.0_wp, gradient, 1)
+   !> gradient += dCN/dx * dE/dCN (was a dense dgemv)
+   do iat = 1, nat
+      do img = cnoff(iat)+1, cnoff(iat+1)
+         gradient(:, cnidx(img)) = gradient(:, cnidx(img)) + dcndr(:, img)*dEdcn(iat)
+      end do
+   end do
    !call dgemv('n', 9, nat, 1.0_wp, dcndL, 9, dEdcn, 1, 1.0_wp, sigma, 1)
 
    energy = sum(energies)

@@ -137,7 +137,7 @@ contains  !> MODULE PROCEDURES START HERE
     integer,allocatable :: cnidx(:),goff(:),gidx(:),gpi(:),gpj(:)
 
     real(wp),allocatable :: grab0(:,:),rab0(:),eeqtmp(:,:)
-    real(wp),allocatable :: cn(:),dcn(:,:,:),qtmp(:)
+    real(wp),allocatable :: cn(:),dcn(:,:),qtmp(:)   !> dcn on the CN supports, see gfnff_dlogcoord_sp
     real(wp),allocatable :: hb_cn(:),hb_dhh(:,:),hb_dbh(:,:,:)
     real(wp),allocatable :: sqrab(:),srab(:)
     real(wp),allocatable :: g5tmp(:,:)
@@ -169,7 +169,7 @@ contains  !> MODULE PROCEDURES START HERE
     gshift = 0.0d0
 
     allocate (sqrab(n*(n+1)/2),srab(n*(n+1)/2),qtmp(n),g5tmp(3,n), &
-   &         eeqtmp(2,n*(n+1)/2),d3list(2,n*(n+1)/2),dcn(3,n,n),cn(n), &
+   &         eeqtmp(2,n*(n+1)/2),d3list(2,n*(n+1)/2),cn(n), &
    &         hb_dhh(3,n),hb_cn(n))
     if (allocated(topo%bond_hb_B)) then
       allocate (hb_dbh(3,max(1,size(topo%bond_hb_B,1)),max(1,topo%bond_hb_nr)))
@@ -303,7 +303,7 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(3,'dCN')
-    call gfnff_dlogcoord(n,at,xyz,srab,cn,dcn,cnthr,param) ! new erf used in GFN0
+    call gfnff_dlogcoord_sp(n,at,xyz,srab,cn,cnoff,cnidx,dcn,cnthr,param) ! new erf used in GFN0
     if (sum(topo%nr_hb) .gt. 0) call dncoord_erf(n,at,xyz,param%rcov,hb_cn,hb_dhh,hb_dbh,900.0d0,topo) ! HB erf CN
 !      if (pr) call timer%measure(3)
 
@@ -323,7 +323,7 @@ contains  !> MODULE PROCEDURES START HERE
 !      if (pr) call timer%measure(5,'D3')
     if (nd3 .gt. 0) then
       call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
-         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,dcn,edisp,g)
+         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,cnoff,cnidx,dcn,edisp,g)
     end if
     deallocate (d3list)
 !      if (pr) call timer%measure(5)
@@ -371,7 +371,12 @@ contains  !> MODULE PROCEDURES START HERE
       qtmp(i) = nlist%q(i)*param%cnf(at(i))/(2.0d0*sqrt(cn(i))+1.d-16)
     end do
 
-    call gemv(dcn,qtmp,g,alpha=-1.0_wp,beta=1.0_wp)
+    !> g -= dCN/dx * qtmp (was a dense gemv)
+    do i = 1,n
+      do k = cnoff(i)+1,cnoff(i+1)
+        g(:,cnidx(k)) = g(:,cnidx(k))-dcn(:,k)*qtmp(i)
+      end do
+    end do
 !      if (pr) call timer%measure(6)
 
 !!!!!!!!!!!!!!!!!!
@@ -383,8 +388,7 @@ contains  !> MODULE PROCEDURES START HERE
       allocate (rab0(topo%nbond),goff(topo%nbond+1),gpi(topo%nbond),gpj(topo%nbond))
       rab0(:) = topo%vbond(1,:) ! shifts
       !> bond length gradients only for the atoms in the CN support of the bond atoms
-      call gfnff_cn_support(n,srab,cnthr,cnoff,cnidx)
-      call gfnffdrab(n,at,xyz,cn,dcn,topo%nbond,topo%blist,rab0,cnoff,cnidx, &
+      call gfnffdrab(n,at,xyz,cn,cnoff,cnidx,dcn,topo%nbond,topo%blist,rab0, &
       &              goff,gidx,grab0,gpi,gpj)
       deallocate (dcn)
 

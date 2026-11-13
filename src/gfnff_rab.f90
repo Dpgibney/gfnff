@@ -32,10 +32,11 @@ contains  !> MODULE PROCEDURES START HERE
 !========================================================================================!
 !========================================================================================!
 
-  subroutine gfnffdrab(n,at,xyz,cn,dcn,nsrb,srblist,rab,cnoff,cnidx,goff,gidx,grab,gpi,gpj)
+  subroutine gfnffdrab(n,at,xyz,cn,cnoff,cnidx,dcn,nsrb,srblist,rab,goff,gidx,grab,gpi,gpj)
 !> The gradient of the bond length estimate of pair k (atoms i, j) is nonzero only for
 !> the atoms in the CN support of i or j (cnidx(cnoff(i)+1:cnoff(i+1)), see
-!> gfnff_cn_support), so it is returned for those atoms only: for pair k, atoms
+!> gfnff_dlogcoord_sp, whose derivatives dcn are input), so it is returned for those
+!> atoms only: for pair k, atoms
 !> gidx(goff(k)+1:goff(k+1)) (ascending) with gradients grab(1:3,goff(k)+1:goff(k+1));
 !> i and j are at positions gpi(k) and gpj(k) of that list.
     implicit none
@@ -44,11 +45,11 @@ contains  !> MODULE PROCEDURES START HERE
     integer  :: at(n)            ! ordinal numbers
     real(wp) :: xyz(3,n)         ! Cartesian coords in Bohr
     real(wp) :: cn(n)            ! D3 CN
-    real(wp) :: dcn(3,n,n)       ! D3 CN derivatives
+    integer  :: cnoff(n+1)       ! CN support lists and
+    integer  :: cnidx(:)
+    real(wp) :: dcn(:,:)         ! CN derivatives on them (gfnff_dlogcoord_sp)
     integer  :: nsrb             ! # of pairs
     integer  :: srblist(2,nsrb)  ! list of atom pairs
-    integer  :: cnoff(n+1)       ! CN support lists (gfnff_cn_support)
-    integer  :: cnidx(:)
     !> OUTPUT
     real(wp) :: rab(nsrb)        ! output bond lengths estimates, input the predetermined bond shifts
     integer  :: goff(nsrb+1)     ! bond lengths gradients, see above
@@ -58,6 +59,7 @@ contains  !> MODULE PROCEDURES START HERE
     !> LOCAL
     integer  :: m,i,j,k,ii,jj,ati,atj,ir,jr
     integer  :: ia,ie,ja,je,np
+    real(wp) :: va(3),vb(3)
     real(wp) :: ra,rb,k1,k2,den,ff
 
 !  fitted on PBExa-3c geom set by SG, 9/2018
@@ -177,27 +179,38 @@ contains  !> MODULE PROCEDURES START HERE
       je = cnoff(j+1)
       np = goff(k)
       do while (ia .le. ie.or.ja .le. je)
+        !> va, vb: dCN(i)/dx(m), dCN(j)/dx(m) (zero outside the supports)
         if (ja .gt. je) then
           m = cnidx(ia)
+          va = dcn(1:3,ia)
+          vb = 0.0_wp
           ia = ia+1
         else if (ia .gt. ie) then
           m = cnidx(ja)
+          va = 0.0_wp
+          vb = dcn(1:3,ja)
           ja = ja+1
         else if (cnidx(ia) .lt. cnidx(ja)) then
           m = cnidx(ia)
+          va = dcn(1:3,ia)
+          vb = 0.0_wp
           ia = ia+1
         else if (cnidx(ja) .lt. cnidx(ia)) then
           m = cnidx(ja)
+          va = 0.0_wp
+          vb = dcn(1:3,ja)
           ja = ja+1
         else
           m = cnidx(ia)
+          va = dcn(1:3,ia)
+          vb = dcn(1:3,ja)
           ia = ia+1
           ja = ja+1
         end if
         np = np+1
         gidx(np) = m
-        grab(1:3,np) = ff*(cnfak(ati)*dcn(1:3,m,i)  &
-    &                    +cnfak(atj)*dcn(1:3,m,j))
+        grab(1:3,np) = ff*(cnfak(ati)*va  &
+    &                    +cnfak(atj)*vb)
         if (m .eq. i) gpi(k) = np-goff(k)
         if (m .eq. j) gpj(k) = np-goff(k)
       end do
