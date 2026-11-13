@@ -140,7 +140,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: sqrab(:),srab(:)
     real(wp),allocatable :: g5tmp(:,:)
     integer,allocatable :: d3list(:,:)
-    integer :: ihbt,nhbt,hbtouch(23) !> atoms touched by an HB term: A, B, H, neighbours of B
+    integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
     !type(tb_timer) :: timer
     real(wp) :: dispthr,cnthr,repthr,hbthr1,hbthr2
 
@@ -551,8 +551,9 @@ contains  !> MODULE PROCEDURES START HERE
 
     if (nlist%nhb2 .gt. 0) then
       !> g5tmp is kept zero between terms. abhgfnff_eg2_rnr and abhgfnff_eg2new write
-      !> only A, B, H and the neighbours of B (j, k, l, nb(:,k)), so only those entries
-      !> are added to g and reset; abhgfnff_eg3 is added and reset in full.
+      !> only A, B, H and the neighbours of B (j, k, l, nb(:,k)), abhgfnff_eg3 only A, B,
+      !> H, C = nb(1,k) and the neighbours of C, so only those entries are added to g
+      !> and reset.
       g5tmp = 0.0_wp
       !$omp parallel do default(none) reduction(+:ehb, g) &
       !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
@@ -561,18 +562,20 @@ contains  !> MODULE PROCEDURES START HERE
         j = nlist%hblist2(1,i)
         k = nlist%hblist2(2,i)
         l = nlist%hblist2(3,i)
-        !Carbonyl case R-C=O...H_A
-        if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and.at(topo%nb(1,k)) .eq. 6) then
+        !Carbonyl case R-C=O...H_A, Nitro case R-N=O...H_A
+        if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and. &
+           & (at(topo%nb(1,k)) .eq. 6.or.at(topo%nb(1,k)) .eq. 7)) then
           call abhgfnff_eg3(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
              & etmp,g5tmp,param,topo)
-          g = g+g5tmp
-          g5tmp = 0.0_wp
-          !Nitro case R-N=O...H_A
-        else if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and.at(topo%nb(1,k)) .eq. 7) then
-          call abhgfnff_eg3(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
-             & etmp,g5tmp,param,topo)
-          g = g+g5tmp
-          g5tmp = 0.0_wp
+          !> touched: A, B, H, C = nb(1,B) and the neighbours of C
+          hbtouch(1:4) = [j,k,l,topo%nb(1,k)]
+          nhbt = 4+topo%nb(20,topo%nb(1,k))
+          hbtouch(5:nhbt) = topo%nb(1:topo%nb(20,topo%nb(1,k)),topo%nb(1,k))
+          do ihbt = 1,nhbt
+            if (any(hbtouch(1:ihbt-1) .eq. hbtouch(ihbt))) cycle
+            g(1:3,hbtouch(ihbt)) = g(1:3,hbtouch(ihbt))+g5tmp(1:3,hbtouch(ihbt))
+            g5tmp(1:3,hbtouch(ihbt)) = 0.0_wp
+          end do
         else
           if (at(k) .eq. 7.and.topo%nb(20,k) .eq. 2) then
             !N hetero aromat
@@ -2165,12 +2168,12 @@ contains  !> MODULE PROCEDURES START HERE
     p_bh = 1.d0+param%hbabmix
     p_ab = -param%hbabmix
 
-    gdr = 0
+    !> gdr is zero on entry (kept so by the caller); only A, H, C (the neighbour of B)
+    !> and the neighbours of C, including B, are written. gtors and gangl are zeroed
+    !> below for the same atoms, once C is known.
     energy = 0
     etors = 0
-    gtors = 0
     eangl = 0
-    gangl = 0
 
     call hbonds(A,B,ca,cb,param,topo)
 
@@ -2189,6 +2192,19 @@ contains  !> MODULE PROCEDURES START HERE
     C = topo%nb(nbb,B)
     nbc = topo%nb(20,C)
     ntors = nbc-nbb
+    if (ntors .gt. 0) then
+      gtors(1:3,C) = 0.0_wp
+      gtors(1:3,H) = 0.0_wp
+      gangl(1:3,C) = 0.0_wp
+      gangl(1:3,H) = 0.0_wp
+      do i = 1,nbc
+        gtors(1:3,topo%nb(i,C)) = 0.0_wp
+        gangl(1:3,topo%nb(i,C)) = 0.0_wp
+      end do
+    else !> (the bend below then uses jj, kk, ll from no torsion, as before)
+      gtors = 0
+      gangl = 0
+    end if
 
     nbb = topo%nb(20,B)
 !> Neighbours of B
