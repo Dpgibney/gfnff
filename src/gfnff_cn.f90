@@ -48,6 +48,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(out) :: dlogCN(3,n,n)
     real(wp),intent(in)  :: thr2
     real(wp)             :: cn(n)
+    real(wp)             :: dlogdcn(n)
     !> counter
     integer  :: i,j,ij,ii
     !> distances
@@ -92,15 +93,19 @@ contains  !> MODULE PROCEDURES START HERE
       end do
     end do
     !> create cutted logarithm CN + derivatives
+    !> dlogCN/dCN per atom, evaluated once (instead of once per pair)
+    do i = 1,n
+      dlogdcn(i) = create_dlogCN(cn(i),param)
+    end do
     do i = 1,n
       ii = i*(i-1)/2
       logCN(i) = create_logCN(cn(i),param)
       !> get dlogCN/dCNi
-      dlogdcni = create_dlogCN(cn(i),param)
+      dlogdcni = dlogdcn(i)
       do j = 1,i-1
         ij = ii+j
         !> get dlogCN/dCNj
-        dlogdcnj = create_dlogCN(cn(j),param)
+        dlogdcnj = dlogdcn(j)
         r = rab(ij)
         if (r .gt. thr) cycle
         r0 = (param%rcov(at(i))+param%rcov(at(j)))
