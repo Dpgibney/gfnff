@@ -336,7 +336,7 @@ end subroutine get_atomic_c6_d4
 !========================================================================================!
 
 subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, &
-      & r4r2, weighting_factor, dispscale, cn, dcndr, energy, gradient)
+      & r4r2, weighting_factor, dispscale, cn, dEdcnsum, energy, gradient)
    use disp_dftd3param
    type(TDispersionData), intent(in) :: dispm
    integer, intent(in) :: nat
@@ -351,7 +351,9 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp), intent(in) :: dispscale
    real(wp), intent(in) :: weighting_factor
    real(wp), intent(in) :: cn(:)
-   real(wp), intent(in) :: dcndr(:, :, :)
+   !> dE/dCN of the dispersion energy is added to dEdcnsum; the caller turns the sum
+   !> over all CN-dependent terms into a gradient (was: gradient += dcndr * dEdcn here)
+   real(wp), intent(inout) :: dEdcnsum(:)
 
    real(wp), intent(inout) :: energy
    real(wp), intent(inout) :: gradient(:, :)
@@ -448,8 +450,7 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    end if
    !$omp end parallel
 
-   call dgemv('n', 3*nat, nat, 1.0_wp, dcndr, 3*nat, dEdcn, 1, 1.0_wp, gradient, 1)
-   !call dgemv('n', 9, nat, 1.0_wp, dcndL, 9, dEdcn, 1, 1.0_wp, sigma, 1)
+   dEdcnsum(1:nat) = dEdcnsum(1:nat) + dEdcn(1:nat)
 
    energy = sum(energies)
 

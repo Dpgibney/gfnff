@@ -133,11 +133,12 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) ::  gammij,eesinf,etmp,phi
     real(wp) ::  rn,dr,g3tmp(3,3),g4tmp(3,4)
     real(wp) :: rij,gacc(3)
-    integer  :: cnoff(n+1),ib0,nsb
-    integer,allocatable :: cnidx(:),goff(:),gidx(:),gpi(:),gpj(:)
 
-    real(wp),allocatable :: grab0(:,:),rab0(:),eeqtmp(:,:)
-    real(wp),allocatable :: cn(:),dcn(:,:,:),qtmp(:)
+    real(wp),allocatable :: rab0(:),dri0(:),drj0(:),eeqtmp(:,:)
+    !> cn: logCN; dlogdcn: dlogCN/dCN; wcn: dE/dlogCN summed over all terms that
+    !> depend on logCN (dispersion, EEQ, bond lengths), turned into a gradient by
+    !> one call of gfnff_logcn_grad
+    real(wp),allocatable :: cn(:),dlogdcn(:),wcn(:),qtmp(:)
     real(wp),allocatable :: hb_cn(:),hb_dhh(:,:),hb_dbh(:,:,:)
     real(wp),allocatable :: sqrab(:),srab(:)
     real(wp),allocatable :: g5tmp(:,:)
@@ -169,7 +170,7 @@ contains  !> MODULE PROCEDURES START HERE
     gshift = 0.0d0
 
     allocate (sqrab(n*(n+1)/2),srab(n*(n+1)/2),qtmp(n),g5tmp(3,n), &
-   &         eeqtmp(2,n*(n+1)/2),d3list(2,n*(n+1)/2),dcn(3,n,n),cn(n), &
+   &         eeqtmp(2,n*(n+1)/2),d3list(2,n*(n+1)/2),cn(n),dlogdcn(n),wcn(n), &
    &         hb_dhh(3,n),hb_cn(n))
     if (allocated(topo%bond_hb_B)) then
       allocate (hb_dbh(3,max(1,size(topo%bond_hb_B,1)),max(1,topo%bond_hb_nr)))
@@ -308,7 +309,8 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(3,'dCN')
-    call gfnff_dlogcoord(n,at,xyz,srab,cn,dcn,cnthr,param) ! new erf used in GFN0
+    call gfnff_logcn(n,at,srab,cn,dlogdcn,cnthr,param) ! new erf used in GFN0
+    wcn = 0.0_wp
     if (sum(topo%nr_hb) .gt. 0) call dncoord_erf(n,at,xyz,param%rcov,hb_cn,hb_dhh,hb_dbh,900.0d0,topo) ! HB erf CN
 !      if (pr) call timer%measure(3)
 
@@ -328,7 +330,7 @@ contains  !> MODULE PROCEDURES START HERE
 !      if (pr) call timer%measure(5,'D3')
     if (nd3 .gt. 0) then
       call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
-         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,dcn,edisp,g)
+         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g)
     end if
     deallocate (d3list)
 !      if (pr) call timer%measure(5)
@@ -374,11 +376,11 @@ contains  !> MODULE PROCEDURES START HERE
     end if
 #endif
 
+    !> dE/dlogCN of the EEQ energy (was: g = g - dcn*qtmp)
     do i = 1,n
       qtmp(i) = nlist%q(i)*param%cnf(at(i))/(2.0d0*sqrt(cn(i))+1.d-16)
+      wcn(i) = wcn(i)-qtmp(i)
     end do
-
-    call gemv(dcn,qtmp,g,alpha=-1.0_wp,beta=1.0_wp)
 !      if (pr) call timer%measure(6)
 
 !!!!!!!!!!!!!!!!!!
@@ -387,18 +389,15 @@ contains  !> MODULE PROCEDURES START HERE
 
 !      if (pr) call timer%measure(7,'bonds')
     if (topo%nbond .gt. 0) then
-      allocate (rab0(topo%nbond),goff(topo%nbond+1),gpi(topo%nbond),gpj(topo%nbond))
+      allocate (rab0(topo%nbond),dri0(topo%nbond),drj0(topo%nbond))
       rab0(:) = topo%vbond(1,:) ! shifts
-      !> bond length gradients only for the atoms in the CN support of the bond atoms
-      call gfnff_cn_support(n,srab,cnthr,cnoff,cnidx)
-      call gfnffdrab(n,at,xyz,cn,dcn,topo%nbond,topo%blist,rab0,cnoff,cnidx, &
-      &              goff,gidx,grab0,gpi,gpj)
-      deallocate (dcn)
+      !> bond length estimates and their derivatives w.r.t. logCN of the two atoms
+      call gfnffdrab(n,at,cn,topo%nbond,topo%blist,rab0,dri0,drj0)
 
-      !$omp parallel do default(none) reduction(+:g, ebond) &
-      !$omp shared(grab0, goff, gidx, gpi, gpj, topo, param, rab0, srab, xyz, at, &
+      !$omp parallel do default(none) reduction(+:g, ebond, wcn) &
+      !$omp shared(dri0, drj0, topo, param, rab0, srab, xyz, at, &
       !$omp&        hb_cn, hb_dhh, hb_dbh, n) &
-      !$omp private(i, k, iat, jat, ij, rab, rij, ib0, nsb, t8, dr, dum, yy, &
+      !$omp private(i, k, iat, jat, ij, rab, rij, t8, dr, dum, yy, &
       !$omp& dx, dy, dz, t4, t5, t6, ati, atj)
       do i = 1,topo%nbond
         iat = topo%blist(1,i)
@@ -408,15 +407,11 @@ contains  !> MODULE PROCEDURES START HERE
         ij = iat*(iat-1)/2+jat
         rab = srab(ij)
         rij = rab0(i)
-        ib0 = goff(i)
-        nsb = goff(i+1)-ib0
         if (topo%nr_hb(i) .ge. 1) then
-          call egbond_hb(i,iat,jat,rab,rij,nsb,gidx(ib0+1),grab0(1,ib0+1), &
-          &              grab0(1,ib0+gpi(i)),grab0(1,ib0+gpj(i)),hb_cn,hb_dhh,hb_dbh, &
-          &              n,at,xyz,ebond,g,param,topo)
+          call egbond_hb(i,iat,jat,rab,rij,dri0(i),drj0(i),hb_cn,hb_dhh,hb_dbh, &
+          &              n,at,xyz,ebond,g,wcn,param,topo)
         else
-          call egbond(i,iat,jat,rab,rij,nsb,gidx(ib0+1),grab0(1,ib0+1), &
-          &           grab0(1,ib0+gpi(i)),grab0(1,ib0+gpj(i)),n,at,xyz,ebond,g,topo)
+          call egbond(i,iat,jat,rab,rij,dri0(i),drj0(i),n,at,xyz,ebond,g,wcn,topo)
         end if
       end do
       !$omp end parallel do
@@ -461,6 +456,9 @@ contains  !> MODULE PROCEDURES START HERE
       end do
       !$omp end parallel do
     end if
+
+    !> gradient of the dispersion, EEQ and bond terms through logCN
+    call gfnff_logcn_grad(n,at,xyz,srab,dlogdcn,wcn,cnthr,param,g)
 !      if (pr) call timer%measure(7)
 
 !!!!!!!!!!!!!!!!!!
@@ -715,9 +713,10 @@ contains  !> MODULE PROCEDURES START HERE
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  subroutine egbond(i,iat,jat,rab,rij,ns,sidx,drij,di,dj,n,at,xyz,e,g,topo)
-!> drij(:,p): gradient of the bond length estimate rij w.r.t. atom sidx(p), for the
-!> ns atoms where it can be nonzero (gfnffdrab); di, dj: its values for iat and jat
+  subroutine egbond(i,iat,jat,rab,rij,dri,drj,n,at,xyz,e,g,wcn,topo)
+!> dri, drj: derivatives of the bond length estimate rij w.r.t. logCN of iat and jat
+!> (gfnffdrab). The gradient through them is not added to g here: dE/dlogCN is added
+!> to wcn, see gfnff_logcn_grad.
     implicit none
     !Dummy
     type(TGFFTopology),intent(in) :: topo
@@ -728,15 +727,12 @@ contains  !> MODULE PROCEDURES START HERE
     integer,intent(in)   :: at(n)
     real(wp),intent(in)    :: rab
     real(wp),intent(in)    :: rij
-    integer,intent(in)     :: ns
-    integer,intent(in)     :: sidx(ns)
-    real(wp),intent(in)    :: drij(3,ns)
-    real(wp),intent(in)    :: di(3),dj(3)
+    real(wp),intent(in)    :: dri,drj
     real(wp),intent(in)    :: xyz(3,n)
     real(wp),intent(inout) :: e
     real(wp),intent(inout) :: g(3,n)
+    real(wp),intent(inout) :: wcn(n)
     !Stack
-    integer j,k
     real(wp) :: dr,dum
     real(wp) :: dx,dy,dz
     real(wp) :: yy
@@ -750,28 +746,25 @@ contains  !> MODULE PROCEDURES START HERE
     dx = xyz(1,iat)-xyz(1,jat)
     dy = xyz(2,iat)-xyz(2,jat)
     dz = xyz(3,iat)-xyz(3,jat)
-    t4 = -yy*(dx/rab-di(1))
-    t5 = -yy*(dy/rab-di(2))
-    t6 = -yy*(dz/rab-di(3))
-    g(1,iat) = g(1,iat)+t4-di(1)*yy ! to avoid if in loop below
-    g(2,iat) = g(2,iat)+t5-di(2)*yy
-    g(3,iat) = g(3,iat)+t6-di(3)*yy
-    t4 = -yy*(-dx/rab-dj(1))
-    t5 = -yy*(-dy/rab-dj(2))
-    t6 = -yy*(-dz/rab-dj(3))
-    g(1,jat) = g(1,jat)+t4-dj(1)*yy ! to avoid if in loop below
-    g(2,jat) = g(2,jat)+t5-dj(2)*yy
-    g(3,jat) = g(3,jat)+t6-dj(3)*yy
-    do k = 1,ns !3B gradient (drij is zero for all other atoms)
-      g(:,sidx(k)) = g(:,sidx(k))+drij(:,k)*yy
-    end do
+    t4 = yy*(dx/rab)
+    t5 = yy*(dy/rab)
+    t6 = yy*(dz/rab)
+    g(1,iat) = g(1,iat)-t4
+    g(2,iat) = g(2,iat)-t5
+    g(3,iat) = g(3,iat)-t6
+    g(1,jat) = g(1,jat)+t4
+    g(2,jat) = g(2,jat)+t5
+    g(3,jat) = g(3,jat)+t6
+    !> yy = dE/drij
+    wcn(iat) = wcn(iat)+yy*dri
+    wcn(jat) = wcn(jat)+yy*drj
 
   end subroutine egbond
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  subroutine egbond_hb(i,iat,jat,rab,rij,ns,sidx,drij,di,dj,hb_cn,hb_dhh,hb_dbh,n,at,xyz,e,g,param,topo)
-!> drij, di, dj as for egbond
+  subroutine egbond_hb(i,iat,jat,rab,rij,dri,drj,hb_cn,hb_dhh,hb_dbh,n,at,xyz,e,g,wcn,param,topo)
+!> dri, drj, wcn as for egbond
     implicit none
     !Dummy
     type(TGFFData),intent(in) :: param
@@ -783,16 +776,14 @@ contains  !> MODULE PROCEDURES START HERE
     integer,intent(in)   :: at(n)
     real(wp),intent(in)    :: rab
     real(wp),intent(in)    :: rij
-    integer,intent(in)     :: ns
-    integer,intent(in)     :: sidx(ns)
-    real(wp),intent(in)    :: drij(3,ns)
-    real(wp),intent(in)    :: di(3),dj(3)
+    real(wp),intent(in)    :: dri,drj
     real(wp),intent(in)    :: xyz(3,n)
     real(wp),intent(in)    :: hb_cn(n)
     real(wp),intent(in)    :: hb_dhh(3,n)      !> dCN(x)/dx(x), see dncoord_erf
     real(wp),intent(in)    :: hb_dbh(:,:,:)    !> dCN(H)/dx(B) per A-H bond and partner
     real(wp),intent(inout) :: e
     real(wp),intent(inout) :: g(3,n)
+    real(wp),intent(inout) :: wcn(n)
     !Stack
     integer j,k
     integer jA,jH
@@ -822,21 +813,18 @@ contains  !> MODULE PROCEDURES START HERE
     dx = xyz(1,iat)-xyz(1,jat)
     dy = xyz(2,iat)-xyz(2,jat)
     dz = xyz(3,iat)-xyz(3,jat)
-    t4 = -yy*(dx/rab-di(1))
-    t5 = -yy*(dy/rab-di(2))
-    t6 = -yy*(dz/rab-di(3))
-    g(1,iat) = g(1,iat)+t4-di(1)*yy ! to avoid if in loop below
-    g(2,iat) = g(2,iat)+t5-di(2)*yy
-    g(3,iat) = g(3,iat)+t6-di(3)*yy
-    t4 = -yy*(-dx/rab-dj(1))
-    t5 = -yy*(-dy/rab-dj(2))
-    t6 = -yy*(-dz/rab-dj(3))
-    g(1,jat) = g(1,jat)+t4-dj(1)*yy ! to avoid if in loop below
-    g(2,jat) = g(2,jat)+t5-dj(2)*yy
-    g(3,jat) = g(3,jat)+t6-dj(3)*yy
-    do k = 1,ns !3B gradient (drij is zero for all other atoms)
-      g(:,sidx(k)) = g(:,sidx(k))+drij(:,k)*yy
-    end do
+    t4 = yy*(dx/rab)
+    t5 = yy*(dy/rab)
+    t6 = yy*(dz/rab)
+    g(1,iat) = g(1,iat)-t4
+    g(2,iat) = g(2,iat)-t5
+    g(3,iat) = g(3,iat)-t6
+    g(1,jat) = g(1,jat)+t4
+    g(2,jat) = g(2,jat)+t5
+    g(3,jat) = g(3,jat)+t6
+    !> yy = dE/drij
+    wcn(iat) = wcn(iat)+yy*dri
+    wcn(jat) = wcn(jat)+yy*drj
     zz = dum*topo%vbond(2,i)*dr**2*t1
     do j = 1,topo%bond_hb_nr !CN gradient
       jH = topo%bond_hb_AH(2,j)

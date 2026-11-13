@@ -32,32 +32,22 @@ contains  !> MODULE PROCEDURES START HERE
 !========================================================================================!
 !========================================================================================!
 
-  subroutine gfnffdrab(n,at,xyz,cn,dcn,nsrb,srblist,rab,cnoff,cnidx,goff,gidx,grab,gpi,gpj)
-!> The gradient of the bond length estimate of pair k (atoms i, j) is nonzero only for
-!> the atoms in the CN support of i or j (cnidx(cnoff(i)+1:cnoff(i+1)), see
-!> gfnff_cn_support), so it is returned for those atoms only: for pair k, atoms
-!> gidx(goff(k)+1:goff(k+1)) (ascending) with gradients grab(1:3,goff(k)+1:goff(k+1));
-!> i and j are at positions gpi(k) and gpj(k) of that list.
+  subroutine gfnffdrab(n,at,cn,nsrb,srblist,rab,dri,drj)
+!> Bond length estimates rab(k) of the pairs k (atoms i, j) and their derivatives with
+!> respect to the coordination numbers of the two atoms, dri(k) = d rab(k)/d cn(i) and
+!> drj(k) = d rab(k)/d cn(j). The gradient of rab(k) is dri(k)*dcn(i)/dx + drj(k)*dcn(j)/dx.
     implicit none
     !> INPUT
     integer  :: n                ! number of atoms
     integer  :: at(n)            ! ordinal numbers
-    real(wp) :: xyz(3,n)         ! Cartesian coords in Bohr
     real(wp) :: cn(n)            ! D3 CN
-    real(wp) :: dcn(3,n,n)       ! D3 CN derivatives
     integer  :: nsrb             ! # of pairs
     integer  :: srblist(2,nsrb)  ! list of atom pairs
-    integer  :: cnoff(n+1)       ! CN support lists (gfnff_cn_support)
-    integer  :: cnidx(:)
     !> OUTPUT
     real(wp) :: rab(nsrb)        ! output bond lengths estimates, input the predetermined bond shifts
-    integer  :: goff(nsrb+1)     ! bond lengths gradients, see above
-    integer,allocatable  :: gidx(:)
-    real(wp),allocatable :: grab(:,:)
-    integer  :: gpi(nsrb),gpj(nsrb)
+    real(wp) :: dri(nsrb),drj(nsrb)
     !> LOCAL
-    integer  :: m,i,j,k,ii,jj,ati,atj,ir,jr
-    integer  :: ia,ie,ja,je,np
+    integer  :: i,j,k,ati,atj,ir,jr
     real(wp) :: ra,rb,k1,k2,den,ff
 
 !  fitted on PBExa-3c geom set by SG, 9/2018
@@ -147,14 +137,6 @@ contains  !> MODULE PROCEDURES START HERE
     p(6,2)=    -1.30000000
 !&>
 
-    np = 0
-    do k = 1,nsrb
-      i = srblist(1,k)
-      j = srblist(2,k)
-      np = np+(cnoff(i+1)-cnoff(i))+(cnoff(j+1)-cnoff(j))
-    end do
-    allocate (gidx(np),grab(3,np))
-    goff(1) = 0
     do k = 1,nsrb
       i = srblist(1,k)
       j = srblist(2,k)
@@ -170,38 +152,8 @@ contains  !> MODULE PROCEDURES START HERE
       k2 = 0.005d0*(p(ir,2)+p(jr,2))
       ff = 1.0d0-k1*den-k2*den**2
       rab(k) = (ra+rb+rab(k))*ff
-      !> union of the (ascending) CN supports of i and j
-      ia = cnoff(i)+1
-      ie = cnoff(i+1)
-      ja = cnoff(j)+1
-      je = cnoff(j+1)
-      np = goff(k)
-      do while (ia .le. ie.or.ja .le. je)
-        if (ja .gt. je) then
-          m = cnidx(ia)
-          ia = ia+1
-        else if (ia .gt. ie) then
-          m = cnidx(ja)
-          ja = ja+1
-        else if (cnidx(ia) .lt. cnidx(ja)) then
-          m = cnidx(ia)
-          ia = ia+1
-        else if (cnidx(ja) .lt. cnidx(ia)) then
-          m = cnidx(ja)
-          ja = ja+1
-        else
-          m = cnidx(ia)
-          ia = ia+1
-          ja = ja+1
-        end if
-        np = np+1
-        gidx(np) = m
-        grab(1:3,np) = ff*(cnfak(ati)*dcn(1:3,m,i)  &
-    &                    +cnfak(atj)*dcn(1:3,m,j))
-        if (m .eq. i) gpi(k) = np-goff(k)
-        if (m .eq. j) gpj(k) = np-goff(k)
-      end do
-      goff(k+1) = np
+      dri(k) = ff*cnfak(ati)
+      drj(k) = ff*cnfak(atj)
 !--------
     end do
 

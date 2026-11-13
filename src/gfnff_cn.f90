@@ -26,7 +26,8 @@ module gfnff_cn
   implicit none
   private
   public :: gfnff_dlogcoord
-  public :: gfnff_cn_support
+  public :: gfnff_logcn
+  public :: gfnff_logcn_grad
 
 !========================================================================================!
 !========================================================================================!
@@ -181,54 +182,93 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_cn_support(n,rab,thr2,cnoff,cnidx)
+  subroutine gfnff_logcn(n,at,rab,logCN,dlogdcn,thr2,param)
 !*****************************************************************
-!* Atoms m with a (possibly) nonzero derivative dCN(b)/dx(m) in
-!* gfnff_dlogcoord, i.e. b itself and all atoms with rab <= thr,
-!* for each atom b in ascending order: cnidx(cnoff(b)+1:cnoff(b+1))
-!* (same distance test as gfnff_dlogcoord).
+!* logCN as in gfnff_dlogcoord and dlogdcn(b) = dlogCN(b)/dCN(b),
+!* without the derivatives with respect to the coordinates
+!* (gfnff_logcn_grad applies those).
 !*****************************************************************
     implicit none
+    type(TGFFData),intent(in) :: param
     integer,intent(in)  :: n
-    real(wp),intent(in) :: rab(n*(n+1)/2)
-    real(wp),intent(in) :: thr2
-    integer,intent(out) :: cnoff(n+1)
-    integer,allocatable,intent(out) :: cnidx(:)
-    integer :: b,i,j,ii,nlo(n),nhi(n),plo(n),phi(n)
-    real(wp) :: thr
+    integer,intent(in)  :: at(n)
+    real(wp),intent(in)  :: rab(n*(n+1)/2)
+    real(wp),intent(out) :: logCN(n)
+    real(wp),intent(out) :: dlogdcn(n)
+    real(wp),intent(in)  :: thr2
+    real(wp) :: cn(n)
+    integer  :: i,j,ii
+    real(wp) :: r,r0,dr,thr,erfCN
+    real(wp),parameter :: kn = -7.5_wp
+    cn = 0.0_wp
     thr = sqrt(thr2)
-    !> per atom: atoms below it, itself, atoms above it (ascending)
-    nlo = 0
-    nhi = 0
     do i = 2,n
       ii = i*(i-1)/2
       do j = 1,i-1
-        if (rab(ii+j) .gt. thr) cycle
-        nlo(i) = nlo(i)+1
-        nhi(j) = nhi(j)+1
+        r = rab(ii+j)
+        if (r .gt. thr) cycle
+        r0 = (param%rcov(at(i))+param%rcov(at(j)))
+        dr = (r-r0)/r0
+        erfCN = 0.5_wp*(1.0_wp+erf(kn*dr))
+        cn(i) = cn(i)+erfCN
+        cn(j) = cn(j)+erfCN
       end do
     end do
-    cnoff(1) = 0
-    do b = 1,n
-      cnoff(b+1) = cnoff(b)+nlo(b)+1+nhi(b)
-      plo(b) = cnoff(b)
-      phi(b) = cnoff(b)+nlo(b)+1
+    do i = 1,n
+      dlogdcn(i) = exp(param%cnmax)/(exp(param%cnmax)+exp(cn(i)))
+      logCN(i) = log(1+exp(param%cnmax))-log(1+exp(param%cnmax-cn(i)))
     end do
-    allocate (cnidx(cnoff(n+1)))
-    do b = 1,n
-      cnidx(cnoff(b)+nlo(b)+1) = b
+  end subroutine gfnff_logcn
+
+!========================================================================================!
+
+  subroutine gfnff_logcn_grad(n,at,xyz,rab,dlogdcn,w,thr2,param,g)
+!*****************************************************************
+!* g(:,m) = g(:,m) + sum_b w(b) * dlogCN(b)/dxyz(:,m)
+!* with the derivatives of gfnff_dlogcoord, dlogCN(:,m,b). With
+!* w(b) = dE/dlogCN(b) this is the gradient of all energy terms
+!* that depend on the coordinates through logCN.
+!* A pair (i,j) within the cutoff contributes
+!*   +-(w(i)*dlogdcn(i)+w(j)*dlogdcn(j))*derfCN/dr*(xyz(:,j)-xyz(:,i))/r
+!* to atoms j and i, so the 3*n*n derivatives are neither stored
+!* nor multiplied with w as a matrix.
+!*****************************************************************
+    implicit none
+    type(TGFFData),intent(in) :: param
+    integer,intent(in)  :: n
+    integer,intent(in)  :: at(n)
+    real(wp),intent(in)  :: xyz(3,n)
+    real(wp),intent(in)  :: rab(n*(n+1)/2)
+    real(wp),intent(in)  :: dlogdcn(n)
+    real(wp),intent(in)  :: w(n)
+    real(wp),intent(in)  :: thr2
+    real(wp),intent(inout) :: g(3,n)
+    real(wp) :: wl(n)
+    integer  :: i,j,ii
+    real(wp) :: r,r0,dr,thr,derivative,f,rij(3),gacc(3)
+    real(wp),parameter :: kn = -7.5_wp
+    real(wp),parameter :: sqrtpi = 1.77245385091_wp
+    thr = sqrt(thr2)
+    do i = 1,n
+      wl(i) = w(i)*dlogdcn(i)
     end do
     do i = 2,n
       ii = i*(i-1)/2
+      gacc = 0.0_wp
       do j = 1,i-1
-        if (rab(ii+j) .gt. thr) cycle
-        plo(i) = plo(i)+1
-        cnidx(plo(i)) = j
-        phi(j) = phi(j)+1
-        cnidx(phi(j)) = i
+        r = rab(ii+j)
+        if (r .gt. thr) cycle
+        r0 = (param%rcov(at(i))+param%rcov(at(j)))
+        dr = (r-r0)/r0
+        derivative = kn/sqrtpi*exp(-kn**2*dr*dr)/r0
+        rij = derivative*(xyz(:,j)-xyz(:,i))/r
+        f = wl(i)+wl(j)
+        g(:,j) = g(:,j)+f*rij
+        gacc = gacc-f*rij
       end do
+      g(:,i) = g(:,i)+gacc
     end do
-  end subroutine gfnff_cn_support
+  end subroutine gfnff_logcn_grad
 
 end module gfnff_cn
 
