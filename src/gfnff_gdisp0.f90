@@ -257,6 +257,21 @@ subroutine get_atomic_c6(nat, atoms, gwvec, gwdcn, c6, dc6dcn)
 end subroutine get_atomic_c6
 !========================================================================================!
 
+pure subroutine c6_axpy(m, gwi, dgwi, u, ud, c6, dci, dcj)
+   !> one reference of atom i: c6 += gwi*u, dc6/dcn(i) += dgwi*u, dc6/dcn(j) += gwi*ud
+   !> for its partners j = 1..m
+   integer, intent(in) :: m
+   real(wp), intent(in) :: gwi, dgwi, u(m), ud(m)
+   real(wp), intent(inout) :: c6(m), dci(m), dcj(m)
+   integer :: j
+   !$omp simd
+   do j = 1, m
+      c6(j) = c6(j) + gwi * u(j)
+      dci(j) = dci(j) + dgwi * u(j)
+      dcj(j) = dcj(j) + gwi * ud(j)
+   end do
+end subroutine c6_axpy
+
 !> calculate atomic dispersion coefficients and their derivatives w.r.t.
 !  the coordination number.
 subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
@@ -271,19 +286,23 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
    !> derivative of the weighting function w.r.t. the coordination number
    real(wp), intent(in) :: gwdcn(:, :)
    !> C6 coefficients for all atom pairs.
-   real(wp), intent(out) :: c6p(:)   !> c6(i,j) at j+i*(i-1)/2, j <= i
+   real(wp), intent(out), contiguous :: c6p(:)   !> c6(i,j) at j+i*(i-1)/2, j <= i
    !> derivative of the C6 w.r.t. the coordination number
-   real(wp), intent(out) :: dc6ip(:), dc6jp(:) !> dc6(i,j)/dcn(i) and dc6(i,j)/dcn(j), same order
+   real(wp), intent(out), contiguous :: dc6ip(:), dc6jp(:) !> dc6(i,j)/dcn(i) and dc6(i,j)/dcn(j), same order
 
    integer :: iat, jat, ati, atj, iref, jref, nel, iel, ni, ij
    real(wp) :: dc6, dc6dcni, dc6dcnj, gwi, dgwi
    integer :: elof(118), elz(118)
+   integer :: ioff
    real(wp), allocatable :: u(:, :, :), ud(:, :, :)
 
    !> c6(i,j) = sum_{iref,jref} gw(iref,i) c6ref(iref,jref,Z_i,Z_j) gw(jref,j). The inner
    !> sum over jref depends on atom j and on the element of atom i only, so it is done
    !> once per atom and element present (u, and ud with dgw/dcn instead of gw):
    !> O(nat * nelements * nref**2 + nat**2 * nref) instead of O(nat**2 * nref**2).
+   !> u and ud are stored with atom j as the first index, so that the sum over iref
+   !> for all partners j of an atom i runs over contiguous data (same order of the
+   !> terms for each pair as before).
    nel = 0
    elof = 0
    do iat = 1, nat
@@ -293,7 +312,7 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
          elz(nel) = atoms(iat)
       end if
    end do
-   allocate(u(size(gwvec, 1), nat, nel), ud(size(gwvec, 1), nat, nel))
+   allocate(u(nat, size(gwvec, 1), nel), ud(nat, size(gwvec, 1), nel))
    do jat = 1, nat
       atj = atoms(jat)
       do iel = 1, nel
@@ -305,8 +324,8 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
                dc6 = dc6 + dispm%c6(iref, jref, ati, atj) * gwvec(jref, jat)
                dc6dcnj = dc6dcnj + dispm%c6(iref, jref, ati, atj) * gwdcn(jref, jat)
             end do
-            u(iref, jat, iel) = dc6
-            ud(iref, jat, iel) = dc6dcnj
+            u(jat, iref, iel) = dc6
+            ud(jat, iref, iel) = dc6dcnj
          end do
       end do
    end do
@@ -315,28 +334,22 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
       ati = atoms(iat)
       iel = elof(ati)
       ni = dispm%nref(ati)
-      do jat = 1, iat
-         dc6 = 0.0_wp
-         dc6dcni = 0.0_wp
-         dc6dcnj = 0.0_wp
-         do iref = 1, ni
-            gwi = gwvec(iref, iat)
-            dgwi = gwdcn(iref, iat)
-            dc6 = dc6 + gwi * u(iref, jat, iel)
-            dc6dcni = dc6dcni + dgwi * u(iref, jat, iel)
-            dc6dcnj = dc6dcnj + gwi * ud(iref, jat, iel)
-         end do
-         ij = jat+iat*(iat-1)/2
-         c6p(ij) = dc6
-         dc6ip(ij) = dc6dcni
-         dc6jp(ij) = dc6dcnj
+      ioff = iat*(iat-1)/2
+      c6p(ioff+1:ioff+iat) = 0.0_wp
+      dc6ip(ioff+1:ioff+iat) = 0.0_wp
+      dc6jp(ioff+1:ioff+iat) = 0.0_wp
+      do iref = 1, ni
+         gwi = gwvec(iref, iat)
+         dgwi = gwdcn(iref, iat)
+         call c6_axpy(iat, gwi, dgwi, u(1, iref, iel), ud(1, iref, iel), &
+            & c6p(ioff+1:ioff+iat), dc6ip(ioff+1:ioff+iat), dc6jp(ioff+1:ioff+iat))
       end do
    end do
 end subroutine get_atomic_c6_d4
 !========================================================================================!
 
 subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, &
-      & r4r2, weighting_factor, dispscale, cn, dEdcnsum, energy, gradient)
+      & r4r2, weighting_factor, dispscale, cn, dEdcnsum, energy, gradient, rowptr)
    use disp_dftd3param
    type(TDispersionData), intent(in) :: dispm
    integer, intent(in) :: nat
@@ -344,7 +357,7 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp), intent(in) :: xyz(:, :)
    integer, intent(in) :: npair
    integer, intent(in) :: pairlist(:, :)
-   real(wp), intent(in) :: zeta_scale(:)
+   real(wp), intent(in), contiguous :: zeta_scale(:)
    real(wp), intent(in) :: r4r2(:)
    real(wp), intent(in) :: radii(:)
 
@@ -357,6 +370,9 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
 
    real(wp), intent(inout) :: energy
    real(wp), intent(inout) :: gradient(:, :)
+   !> optional: the caller states that the pair list is ordered by rows, pairs
+   !> rowptr(iat)+1..rowptr(iat+1) belonging to atom iat with jat < iat ascending
+   integer, intent(in), optional :: rowptr(:)
 
    integer :: max_ref
    integer :: iat, jat, ati, atj, ij, img
@@ -370,6 +386,15 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp), allocatable :: c6p(:), dc6ip(:), dc6jp(:)
    real(wp), allocatable :: energies(:), dEdcn(:)
 
+   !> row-wise evaluation (see below)
+   logical :: rowwise, dense
+   integer :: m, k, ioff, ntyp, it, jt, previ, prevj
+   integer, allocatable :: rfirst(:), rcnt(:), ityp(:), typz(:), tb(:), jl(:)
+   real(wp), allocatable :: xs(:), ys(:), zs(:), r03t(:, :), r04t(:, :), rrt(:, :)
+   real(wp), allocatable :: ev(:), di(:), dj(:), gx(:), gy(:), gz(:)
+   real(wp), allocatable :: gsx(:), gsy(:), gsz(:)
+   real(wp), allocatable :: xb(:), yb(:), zb(:), c6b(:), dcib(:), dcjb(:), zetab(:)
+
    max_ref = maxval(dispm%nref(at))
    allocate(gw(max_ref, nat), dgwdcn(max_ref, nat), c6p(nat*(nat+1)/2), &
       &     dc6ip(nat*(nat+1)/2), dc6jp(nat*(nat+1)/2), energies(nat), dEdcn(nat), source=0.0_wp)
@@ -380,6 +405,159 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    !dgwdcn = dgwdcn*zeta_scale
    call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6p, dc6ip, dc6jp)
 
+   !> Is the pair list ordered by rows (iat ascending, jat < iat ascending within a row),
+   !> as gfnff_eg builds it? Then rfirst/rcnt give the pairs of each row.
+   allocate(rfirst(nat), rcnt(nat))
+   rcnt = 0
+   rowwise = .true.
+   previ = 0
+   prevj = 0
+   if (present(rowptr)) then
+      do iat = 1, nat
+         rfirst(iat) = rowptr(iat) + 1
+         rcnt(iat) = rowptr(iat+1) - rowptr(iat)
+      end do
+   else
+   do img = 1, npair
+      iat = pairlist(1, img)
+      jat = pairlist(2, img)
+      if (iat /= previ) then
+         if (iat < previ) then
+            rowwise = .false.
+            exit
+         end if
+         rfirst(iat) = img
+         previ = iat
+         prevj = 0
+      end if
+      if (jat <= prevj .or. jat >= iat) then
+         rowwise = .false.
+         exit
+      end if
+      rcnt(iat) = rcnt(iat) + 1
+      prevj = jat
+   end do
+   end if
+
+   if (rowwise) then
+   !> Row-wise evaluation. For one atom iat the pair terms of all its partners jat are
+   !> computed by d3_kernel in a loop without dependencies between iterations (!$omp simd),
+   !> from contiguous arrays: coordinates stored per component, the packed pair arrays
+   !> (contiguous in jat for a fixed iat), and r0**3, r0**4 and 2*r4r2ij looked up per pair
+   !> of element types. The results are then added to the accumulators in the order of the
+   !> pair list, with the same arithmetic per pair as in the loop over pairs below, so
+   !> the result of a single thread is unchanged. A row that lacks some jat < iat (beyond
+   !> the cutoff) is gathered into buffers first.
+   allocate(xs(nat), ys(nat), zs(nat), ityp(nat), typz(nat))
+   ntyp = 0
+   do iat = 1, nat
+      xs(iat) = xyz(1, iat)
+      ys(iat) = xyz(2, iat)
+      zs(iat) = xyz(3, iat)
+      ityp(iat) = 0
+      do k = 1, ntyp
+         if (typz(k) == at(iat)) ityp(iat) = k
+      end do
+      if (ityp(iat) == 0) then
+         ntyp = ntyp + 1
+         typz(ntyp) = at(iat)
+         ityp(iat) = ntyp
+      end if
+   end do
+   allocate(r03t(ntyp, ntyp), r04t(ntyp, ntyp), rrt(ntyp, ntyp))
+   do it = 1, ntyp      !> type of iat
+      ati = typz(it)
+      do jt = 1, ntyp   !> type of jat
+         atj = typz(jt)
+         r4r2ij = 3*r4r2(ati)*r4r2(atj)
+         r0 = radii(min(ati, atj)+max(ati, atj)*(max(ati, atj)-1)/2) !> radii(lin(ati, atj))
+         r03t(jt, it) = r0**3
+         r04t(jt, it) = r0**4
+         rrt(jt, it) = 2*r4r2ij
+      end do
+   end do
+
+   !$omp parallel default(none) &
+   !$omp reduction(+:energies, gradient, dEdcn) &
+   !$omp shared(nat, pairlist, zeta_scale, dispscale, c6p, dc6ip, dc6jp, rfirst, rcnt, &
+   !$omp&       xs, ys, zs, ityp, ntyp, r03t, r04t, rrt) &
+   !$omp private(iat, jat, m, k, ioff, img, dense, eacc, dacc, gacc, ev, di, dj, gx, gy, gz, &
+   !$omp&        xb, yb, zb, c6b, dcib, dcjb, zetab, tb, jl, gsx, gsy, gsz)
+   allocate(ev(nat), di(nat), dj(nat), gx(nat), gy(nat), gz(nat))
+   !> gradient of this thread, one array per component (added to gradient at the end)
+   allocate(gsx(nat), gsy(nat), gsz(nat), source=0.0_wp)
+   allocate(xb(nat), yb(nat), zb(nat), c6b(nat), dcib(nat), dcjb(nat), zetab(nat), tb(nat), jl(nat))
+   !$omp do schedule(static, 8)
+   do iat = 1, nat
+      m = rcnt(iat)
+      if (m == 0) cycle
+      ioff = iat*(iat-1)/2
+      dense = (m == iat-1)
+      if (dense) then
+         !> partners 1..iat-1: everything is contiguous already
+         call d3_kernel(m, xs(iat), ys(iat), zs(iat), xs, ys, zs, ityp, ntyp, &
+            & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
+            & c6p(ioff+1), dc6ip(ioff+1), dc6jp(ioff+1), zeta_scale(ioff+1:ioff+m), dispscale, &
+            & ev, di, dj, gx, gy, gz)
+      else
+         img = rfirst(iat)-1
+         do k = 1, m
+            jat = pairlist(2, img+k)
+            jl(k) = jat
+            xb(k) = xs(jat)
+            yb(k) = ys(jat)
+            zb(k) = zs(jat)
+            tb(k) = ityp(jat)
+            c6b(k) = c6p(ioff+jat)
+            dcib(k) = dc6ip(ioff+jat)
+            dcjb(k) = dc6jp(ioff+jat)
+            zetab(k) = zeta_scale(ioff+jat)
+         end do
+         call d3_kernel(m, xs(iat), ys(iat), zs(iat), xb, yb, zb, tb, ntyp, &
+            & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
+            & c6b, dcib, dcjb, zetab, dispscale, ev, di, dj, gx, gy, gz)
+      end if
+      !> partners: independent updates
+      if (dense) then
+         call d3_addj(m, ev, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
+      else
+         do k = 1, m
+            jat = jl(k)
+            energies(jat) = energies(jat) + ev(k)
+            dEdcn(jat) = dEdcn(jat) - dj(k)
+            gsx(jat) = gsx(jat) - gx(k)
+            gsy(jat) = gsy(jat) - gy(k)
+            gsz(jat) = gsz(jat) - gz(k)
+         end do
+      end if
+      !> atom iat: sums over its row, in the order of the pair list
+      eacc = 0.0_wp
+      dacc = 0.0_wp
+      gacc = 0.0_wp
+      do k = 1, m
+         eacc = eacc + ev(k)
+         dacc = dacc - di(k)
+         gacc(1) = gacc(1) + gx(k)
+         gacc(2) = gacc(2) + gy(k)
+         gacc(3) = gacc(3) + gz(k)
+      end do
+      energies(iat) = energies(iat) + eacc
+      dEdcn(iat) = dEdcn(iat) + dacc
+      gsx(iat) = gsx(iat) + gacc(1)
+      gsy(iat) = gsy(iat) + gacc(2)
+      gsz(iat) = gsz(iat) + gacc(3)
+   end do
+   !$omp end do
+   do iat = 1, nat
+      gradient(1, iat) = gradient(1, iat) + gsx(iat)
+      gradient(2, iat) = gradient(2, iat) + gsy(iat)
+      gradient(3, iat) = gradient(3, iat) + gsz(iat)
+   end do
+   deallocate(ev, di, dj, gx, gy, gz, xb, yb, zb, c6b, dcib, dcjb, zetab, tb, jl, gsx, gsy, gsz)
+   !$omp end parallel
+
+   else
+   !> General pair list: one pair after the other.
    !> The pairs come row by row (iat ascending, jat < iat). The contributions to atom
    !> iat of its own row are summed in registers (eacc, dacc, gacc) and added when the
    !> row ends: its (private) entries are still zero then, since only later rows add
@@ -450,11 +628,72 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    end if
    !$omp end parallel
 
+   end if
+
    dEdcnsum(1:nat) = dEdcnsum(1:nat) + dEdcn(1:nat)
 
    energy = sum(energies)
 
 end subroutine d3_gradient
+
+pure subroutine d3_addj(m, ev, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
+   !> add the pair terms of a row to its partners 1..m
+   integer, intent(in) :: m
+   real(wp), intent(in) :: ev(m), dj(m), gx(m), gy(m), gz(m)
+   real(wp), intent(inout) :: energies(m), dEdcn(m), gsx(m), gsy(m), gsz(m)
+   integer :: k
+   !$omp simd
+   do k = 1, m
+      energies(k) = energies(k) + ev(k)
+      dEdcn(k) = dEdcn(k) - dj(k)
+      gsx(k) = gsx(k) - gx(k)
+      gsy(k) = gsy(k) - gy(k)
+      gsz(k) = gsz(k) - gz(k)
+   end do
+end subroutine d3_addj
+
+subroutine d3_kernel(m, xi, yi, zi, xj, yj, zj, tj, ntyp, r03c, r04c, rrc, c6, dci, dcj, zeta, &
+      & dispscale, ev, di, dj, gx, gy, gz)
+   !> Pair terms of atom i (at xi, yi, zi) with m partners j, as in the pair loop of
+   !> d3_gradient: ev = dE, gx, gy, gz = dG, di = dc6i*disp, dj = dc6j*disp per pair.
+   !> tj is the element type index of each partner; r03c, r04c and rrc hold r0**3, r0**4
+   !> and 2*r4r2ij for the type of atom i and each partner type.
+   integer, intent(in) :: m, ntyp
+   real(wp), intent(in) :: xi, yi, zi, dispscale
+   real(wp), intent(in) :: xj(m), yj(m), zj(m)
+   integer, intent(in) :: tj(m)
+   real(wp), intent(in) :: r03c(ntyp), r04c(ntyp), rrc(ntyp)
+   real(wp), intent(in) :: c6(m), dci(m), dcj(m), zeta(m)
+   real(wp), intent(out) :: ev(m), di(m), dj(m), gx(m), gy(m), gz(m)
+   integer :: k
+   real(wp) :: rx, ry, rz, r2, t6, t8, d6, d8, disp, ddisp, cd, rr
+
+   !$omp simd private(rx, ry, rz, r2, t6, t8, d6, d8, disp, ddisp, cd, rr)
+   do k = 1, m
+      rx = xi - xj(k)
+      ry = yi - yj(k)
+      rz = zi - zj(k)
+      r2 = rx*rx + ry*ry + rz*rz
+      rr = rrc(tj(k))
+
+      t6 = 1._wp/(r2**3+r03c(tj(k)))
+      t8 = 1._wp/(r2**4+r04c(tj(k)))
+
+      d6 = -6*r2**2*t6**2
+      d8 = -8*r2**3*t8**2
+
+      disp = (t6 + rr*t8) * zeta(k)*dispscale
+      ddisp= (d6 + rr*d8) * zeta(k)*dispscale
+
+      ev(k) = -c6(k)*disp * 0.5_wp
+      cd = -c6(k)*ddisp
+      gx(k) = cd*rx
+      gy(k) = cd*ry
+      gz(k) = cd*rz
+      di(k) = dci(k) * disp
+      dj(k) = dcj(k) * disp
+   end do
+end subroutine d3_kernel
 
 real(wp) pure elemental function weight_cn(wf,cn,cnref) result(cngw)
    real(wp),intent(in) :: wf, cn, cnref

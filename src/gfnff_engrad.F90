@@ -142,7 +142,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: hb_cn(:),hb_dhh(:,:),hb_dbh(:,:,:)
     real(wp),allocatable :: sqrab(:),srab(:)
     real(wp),allocatable :: g5tmp(:,:)
-    integer,allocatable :: d3list(:,:)
+    integer,allocatable :: d3list(:,:),d3row(:)
     integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
     !type(tb_timer) :: timer
     real(wp) :: dispthr,cnthr,repthr,hbthr1,hbthr2
@@ -181,8 +181,10 @@ contains  !> MODULE PROCEDURES START HERE
 !      if (pr) call timer%new(10 + count([allocated(solvation)]),.false.)
 
 !      if (pr) call timer%measure(1,'distance/D3 list')
+    allocate (d3row(n+1))
     nd3 = 0
     do i = 1,n
+      d3row(i) = nd3   !> pairs d3row(i)+1..d3row(i+1) of the D3 list belong to atom i
       ij = i*(i-1)/2
       do j = 1,i-1
         k = ij+j
@@ -202,6 +204,7 @@ contains  !> MODULE PROCEDURES START HERE
       sqrab(ij+i) = 0.0d0
       srab(ij+i) = 0.0d0
     end do
+    d3row(n+1) = nd3
 !      if (pr) call timer%measure(1)
 
 !!!!!!!!!!!!
@@ -330,9 +333,9 @@ contains  !> MODULE PROCEDURES START HERE
 !      if (pr) call timer%measure(5,'D3')
     if (nd3 .gt. 0) then
       call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
-         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g)
+         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g,rowptr=d3row)
     end if
-    deallocate (d3list)
+    deallocate (d3list,d3row)
 !      if (pr) call timer%measure(5)
 
 !!!!!!!!
