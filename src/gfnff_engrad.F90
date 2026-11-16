@@ -552,6 +552,8 @@ contains  !> MODULE PROCEDURES START HERE
 
 !      if (pr) call timer%measure(10,'HB/XB (incl list setup)')
 
+    if (nlist%nhb1 .gt. 0.or.nlist%nhb2 .gt. 0) call gfnff_hbq_update(n,topo%qa,param,nlist)
+
     if (nlist%nhb1 .gt. 0) then
       !$omp parallel do default(none) reduction(+:ehb, g) &
       !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
@@ -560,7 +562,7 @@ contains  !> MODULE PROCEDURES START HERE
         j = nlist%hblist1(1,i)
         k = nlist%hblist1(2,i)
         l = nlist%hblist1(3,i)
-        call abhgfnff_eg1(n,j,k,l,at,xyz,topo%qa,sqrab,srab,etmp,g3tmp,param,topo)
+        call abhgfnff_eg1(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab,etmp,g3tmp,param,topo)
         g(1:3,j) = g(1:3,j)+g3tmp(1:3,1)
         g(1:3,k) = g(1:3,k)+g3tmp(1:3,2)
         g(1:3,l) = g(1:3,l)+g3tmp(1:3,3)
@@ -585,7 +587,7 @@ contains  !> MODULE PROCEDURES START HERE
         !Carbonyl case R-C=O...H_A, Nitro case R-N=O...H_A
         if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and. &
            & (at(topo%nb(1,k)) .eq. 6.or.at(topo%nb(1,k)) .eq. 7)) then
-          call abhgfnff_eg3(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
+          call abhgfnff_eg3(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
              & etmp,g5tmp,param,topo)
           !> touched: A, B, H, C = nb(1,B) and the neighbours of C
           hbtouch(1:4) = [j,k,l,topo%nb(1,k)]
@@ -599,11 +601,11 @@ contains  !> MODULE PROCEDURES START HERE
         else
           if (at(k) .eq. 7.and.topo%nb(20,k) .eq. 2) then
             !N hetero aromat
-            call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
+            call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
                & etmp,g5tmp,param,topo)
           else
             !Default
-            call abhgfnff_eg2new(n,j,k,l,at,xyz,topo%qa,sqrab,srab, &
+            call abhgfnff_eg2new(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
                & etmp,g5tmp,param,topo)
           end if
           hbtouch(1:3) = [j,k,l]
@@ -1441,13 +1443,56 @@ contains  !> MODULE PROCEDURES START HERE
 !ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 !> subroutine for case 1: A...H...B
+  pure elemental function hbpow(x,a) result(y)
+!> x**a for the distance damping of the HB and XB terms. The exponent (hbalp) is 6 in
+!> GFN-FF, for which three multiplications replace the pow() call.
+    real(wp),intent(in) :: x,a
+    real(wp) :: y
+    if (a .eq. 6.0_wp) then
+      y = x*x
+      y = y*y*y
+    else
+      y = x**a
+    end if
+  end function hbpow
+
+  subroutine gfnff_hbq_update(n,qa,param,nlist)
+!> The HB terms scale with exp(hbst*q)/(exp(hbst*q)+hbsf) of the hydrogen and with
+!> exp(-hbst*q)/(exp(-hbst*q)+hbsf) of A and B, where q are the topology charges. They
+!> were evaluated in every HB term (three exponentials each); nlist%hbq keeps them per
+!> atom and is only recomputed if the charges change.
+    implicit none
+    integer,intent(in) :: n
+    real(wp),intent(in) :: qa(n)
+    type(TGFFData),intent(in) :: param
+    type(TGFFNeighbourList),intent(inout) :: nlist
+    integer :: i
+    real(wp) :: ex1,ex2
+    if (allocated(nlist%hbqref)) then
+      if (size(nlist%hbqref) .eq. n) then
+        if (all(nlist%hbqref(1:n) .eq. qa(1:n))) return
+      end if
+      deallocate (nlist%hbqref,nlist%hbq)
+    end if
+    allocate (nlist%hbq(2,n),nlist%hbqref(n))
+    nlist%hbqref(1:n) = qa(1:n)
+    do i = 1,n
+      ex1 = exp(param%hbst*qa(i))
+      ex2 = ex1+param%hbsf
+      nlist%hbq(1,i) = ex1/ex2
+      ex1 = exp(-param%hbst*qa(i))
+      ex2 = ex1+param%hbsf
+      nlist%hbq(2,i) = ex1/ex2
+    end do
+  end subroutine gfnff_hbq_update
+
   subroutine abhgfnff_eg1(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,3)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
@@ -1502,31 +1547,21 @@ contains  !> MODULE PROCEDURES START HERE
     outl = 2.d0/(1.d0+ratio2)
 
 !     long damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !     short damping
     shortcut = param%hbscut*radab
-    ratio3 = (shortcut/rab2)**param%hbalp
+    ratio3 = hbpow(shortcut/rab2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl
     rdamp = damp/rab2/rab
 
-!     hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!     hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!     hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
 !     donor-acceptor term
     rah4 = rah2*rah2
@@ -1611,7 +1646,7 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
@@ -1710,12 +1745,12 @@ contains  !> MODULE PROCEDURES START HERE
     outl_nb_tot = product(outl_nb)
 
 !     long damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !     short damping
     shortcut = param%hbscut*radab
-    ratio3 = (shortcut/rab2)**param%hbalp
+    ratio3 = hbpow(shortcut/rab2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl
@@ -1724,20 +1759,10 @@ contains  !> MODULE PROCEDURES START HERE
     rabdamp = damp*((p_ab/rab2/rab))
     rdamp = rbhdamp+rabdamp
 
-!     hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!     hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!     hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
     qhoutl = qh*outl*outl_nb_tot
 
@@ -1846,7 +1871,7 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   !> squared dist
     real(wp) :: srab(n*(n+1)/2)    !> dist
 
@@ -1976,12 +2001,12 @@ contains  !> MODULE PROCEDURES START HERE
     outl_nb_tot = product(outl_nb)
 
 !> long range damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !> short range damping
     shortcut = param%hbscut*radab
-    ratio3 = (shortcut/rab2)**param%hbalp
+    ratio3 = hbpow(shortcut/rab2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl
@@ -1990,20 +2015,10 @@ contains  !> MODULE PROCEDURES START HERE
     rabdamp = damp*((p_ab/rab2/rab))
     rdamp = rbhdamp+rabdamp
 
-!> hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!> hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!> hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
     qhoutl = qh*outl*outl_nb_tot*outl_lp
 
@@ -2145,7 +2160,7 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
@@ -2279,7 +2294,7 @@ contains  !> MODULE PROCEDURES START HERE
     outl_nb_tot = product(outl_nb)
 
 !> long range damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !> short range damping
@@ -2349,20 +2364,10 @@ contains  !> MODULE PROCEDURES START HERE
     gangl(1:3,kk) = gangl(1:3,kk)+g3tmp(1:3,2)
     gangl(1:3,ll) = gangl(1:3,ll)+g3tmp(1:3,3)
 
-!> hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!> hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!> hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
     qhoutl = qh*outl*outl_nb_tot
 
@@ -2492,7 +2497,7 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,C,D,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
@@ -2588,12 +2593,12 @@ contains  !> MODULE PROCEDURES START HERE
     outl = 2.d0/(1.d0+ratio2)
 
 !> long range damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !> short range damping
     shortcut = param%hbscut*radab
-    ratio3 = (shortcut/rab2)**param%hbalp
+    ratio3 = hbpow(shortcut/rab2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl
@@ -2646,20 +2651,10 @@ contains  !> MODULE PROCEDURES START HERE
     gangl(1:3,ll) = gangl(1:3,ll)+g3tmp(1:3,3)
     eangl = eangl+etmp
 
-!> hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!> hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!> hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
 !> max distance to neighbors excluded, would lead to linear C=O-H
     qhoutl = qh*outl
@@ -2751,7 +2746,7 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,C,D,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
-    real(wp) :: q(n)
+    real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
@@ -2846,12 +2841,12 @@ contains  !> MODULE PROCEDURES START HERE
     outl = 2.d0/(1.d0+ratio2)
 
 !> long range damping
-    ratio1 = (rab2/param%hblongcut)**param%hbalp
+    ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !> short range damping
     shortcut = param%hbscut*radab
-    ratio3 = (shortcut/rab2)**param%hbalp
+    ratio3 = hbpow(shortcut/rab2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl
@@ -2906,20 +2901,10 @@ contains  !> MODULE PROCEDURES START HERE
     gdr(1:3,ll) = gdr(1:3,ll)+g3tmp(1:3,3)
     eangl = eangl+etmp
 
-!> hydrogen charge scaled term
-    ex1h = exp(param%hbst*q(H))
-    ex2h = ex1h+param%hbsf
-    qh = ex1h/ex2h
-
-!> hydrogen charge scaled term
-    ex1a = exp(-param%hbst*q(A))
-    ex2a = ex1a+param%hbsf
-    qa = ex1a/ex2a
-
-!> hydrogen charge scaled term
-    ex1b = exp(-param%hbst*q(B))
-    ex2b = ex1b+param%hbsf
-    qb = ex1b/ex2b
+!     charge scaled terms of H, A and B (tabulated per atom, see gfnff_hbq_update)
+    qh = q(1,H)
+    qa = q(2,A)
+    qb = q(2,B)
 
 !> max distance to neighbors excluded, would lead to linear C=O-H
     qhoutl = qh*outl
@@ -3039,12 +3024,12 @@ contains  !> MODULE PROCEDURES START HERE
     outl = 2.d0/(1.d0+ratio2)
 
 !> long damping
-    ratio1 = (rbx2/param%hblongcut_xb)**param%hbalp
+    ratio1 = hbpow(rbx2/param%hblongcut_xb,param%hbalp)
     dampl = 1.d0/(1.d0+ratio1)
 
 !> short damping
     shortcut = param%xbscut*(param%rad(at(A))+param%rad(at(B)))
-    ratio3 = (shortcut/rbx2)**param%hbalp
+    ratio3 = hbpow(shortcut/rbx2,param%hbalp)
     damps = 1.d0/(1.d0+ratio3)
 
     damp = damps*dampl

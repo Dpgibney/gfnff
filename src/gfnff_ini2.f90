@@ -727,8 +727,8 @@ contains  !> MODULE PROCEDURES START HERE
         ijnonbond = topo%bpair(ij) .ne. 1
         do k = 1,topo%nathbH
           nh = topo%hbatHl(k)
-          inh = lin(i,nh)
-          jnh = lin(j,nh)
+          inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
+          jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
           if (topo%bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
             nlist%nhb2 = nlist%nhb2+1
             nlist%hblist2(1,nlist%nhb2) = i
@@ -796,8 +796,8 @@ contains  !> MODULE PROCEDURES START HERE
       ijnonbond = topo%bpair(ij) .ne. 1
       do k = 1,topo%nathbH
         nh = topo%hbatHl(k)
-        inh = lin(i,nh)
-        jnh = lin(j,nh)
+        inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
+        jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
         if (topo%bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
           bond_nr = bond_nr+1
           bond_hbl(1,bond_nr) = i
@@ -840,8 +840,8 @@ contains  !> MODULE PROCEDURES START HERE
       ijnonbond = topo%bpair(ij) .ne. 1
       do k = 1,topo%nathbH
         nh = topo%hbatHl(k)
-        inh = lin(i,nh)
-        jnh = lin(j,nh)
+        inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
+        jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
         if (topo%bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
           bond_hbn = bond_hbn+1
         elseif (topo%bpair(jnh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
@@ -1088,8 +1088,8 @@ contains  !> MODULE PROCEDURES START HERE
       ijnonbond = topo%bpair(ij) .ne. 1
       do k = 1,topo%nathbH
         nh = topo%hbatHl(k)
-        inh = lin(i,nh)
-        jnh = lin(j,nh)
+        inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
+        jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
         if (topo%bpair(inh) .eq. 1.and.ijnonbond) then
           nhb2 = nhb2+1
         elseif (topo%bpair(jnh) .eq. 1.and.ijnonbond) then

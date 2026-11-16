@@ -164,6 +164,10 @@ module gfnff_data_types
     integer,allocatable :: hblist2(:,:)
     !> XBs
     integer,allocatable :: hblist3(:,:)
+    !> charge factors of the HB terms, hbq(1,i) for atom i as the hydrogen and
+    !> hbq(2,i) as A or B, and the (topology) charges they were made from
+    real(wp),allocatable :: hbq(:,:)
+    real(wp),allocatable :: hbqref(:)
   end type TGFFNeighbourList
 
   interface new
