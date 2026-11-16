@@ -141,6 +141,12 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: cn(:),dlogdcn(:),wcn(:),qtmp(:)
     real(wp),allocatable :: hb_cn(:),hb_dhh(:,:),hb_dbh(:,:,:)
     real(wp),allocatable :: sqrab(:),srab(:)
+    !> coordinates per component, work arrays and per-component gradients of the row-wise pair loops
+    real(wp),allocatable :: xs(:),ys(:),zs(:)
+    real(wp),allocatable :: wa(:),wb(:),w3x(:),w3y(:),w3z(:),gsx(:),gsy(:),gsz(:)
+    real(wp),allocatable :: wc(:),wd(:),we(:),wxj(:),wyj(:),wzj(:)
+    integer,allocatable :: jl(:)
+    integer :: nrp
     real(wp),allocatable :: g5tmp(:,:)
     integer,allocatable :: d3list(:,:),d3row(:)
     integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
@@ -205,6 +211,10 @@ contains  !> MODULE PROCEDURES START HERE
       srab(ij+i) = 0.0d0
     end do
     d3row(n+1) = nd3
+    allocate (xs(n),ys(n),zs(n))
+    xs(:) = xyz(1,:)
+    ys(:) = xyz(2,:)
+    zs(:) = xyz(3,:)
 !      if (pr) call timer%measure(1)
 
 !!!!!!!!!!!!
@@ -249,36 +259,53 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(2,'non bonded repulsion')
-    !> The gradient of atom iat from its own row (jat < iat) is summed in gacc and added
-    !> after the row; its (private) entry is still zero then (later rows add to it as
-    !> jat), so the result is the same as adding the terms one by one. Same below (EEQ).
-    !$omp parallel do default(none) reduction(+:erep, g) &
-    !$omp shared(n, at, xyz, srab, sqrab, repthr, topo, param) &
-    !$omp private(iat, jat, m, ij, ati, atj, rab, r2, r3, t8, t16, t19, t26, t27, gacc)
+    !> Row-wise: the partners jat < iat within the cutoff that are not bonded pairs are
+    !> collected, rep_row computes their terms in loops without dependencies between
+    !> iterations (the exponentials in a scalar loop in between), and the terms are added
+    !> in the order of jat: every term has the same value and is added in the same order
+    !> as in the former loop over pairs. The gradient of atom iat from its own row is
+    !> summed in gacc and added after the row; its entry is still zero then (later rows
+    !> add to it as jat).
+    !$omp parallel default(none) reduction(+:erep, g) &
+    !$omp shared(n, at, xs, ys, zs, srab, sqrab, repthr, topo, param) &
+    !$omp private(iat, jat, m, ij, k, nrp, gacc, jl, wa, wb, wc, wd, we, w3x, w3y, w3z, wxj, wyj, wzj)
+    allocate (jl(n),wa(n),wb(n),wc(n),wd(n),we(n),w3x(n),w3y(n),w3z(n),wxj(n),wyj(n),wzj(n))
+    !$omp do
     do iat = 1,n
       m = iat*(iat-1)/2
-      gacc = 0.0_wp
+      nrp = 0
       do jat = 1,iat-1
         ij = m+jat
-        r2 = sqrab(ij)
-        if (r2 .gt. repthr) cycle ! cut-off
+        if (sqrab(ij) .gt. repthr) cycle ! cut-off
         if (topo%bpair(ij) .eq. 1) cycle ! list avoided because of memory
-        ati = at(iat)
-        atj = at(jat)
-        rab = srab(ij)
-        t16 = rab*sqrt(rab) !> r2**0.75, without a pow() call
-        t19 = t16*t16
-        t8 = t16*topo%alphanb(ij)
-        t26 = exp(-t8)*param%repz(ati)*param%repz(atj)*param%repscaln
-        erep = erep+t26/rab !energy
-        t27 = t26*(1.5d0*t8+1.0d0)/t19
-        r3 = (xyz(:,iat)-xyz(:,jat))*t27
-        gacc = gacc-r3                     !> g(:,iat) = g(:,iat)-r3
-        g(:,jat) = g(:,jat)+r3
+        nrp = nrp+1
+        jl(nrp) = jat
+        wa(nrp) = srab(ij)
+        wb(nrp) = topo%alphanb(ij)
+        wc(nrp) = param%repz(at(jat))
+        wxj(nrp) = xs(jat)
+        wyj(nrp) = ys(jat)
+        wzj(nrp) = zs(jat)
+      end do
+      if (nrp .eq. 0) cycle
+      call rep_row(nrp,xs(iat),ys(iat),zs(iat),param%repz(at(iat)),param%repscaln, &
+         &         wxj,wyj,wzj,wa,wb,wc,wd,we,w3x,w3y,w3z)
+      gacc = 0.0_wp
+      do k = 1,nrp
+        jat = jl(k)
+        erep = erep+we(k) !energy
+        gacc(1) = gacc(1)-w3x(k)           !> g(:,iat) = g(:,iat)-r3
+        gacc(2) = gacc(2)-w3y(k)
+        gacc(3) = gacc(3)-w3z(k)
+        g(1,jat) = g(1,jat)+w3x(k)
+        g(2,jat) = g(2,jat)+w3y(k)
+        g(3,jat) = g(3,jat)+w3z(k)
       end do
       g(:,iat) = g(:,iat)+gacc
     end do
-    !$omp end parallel do
+    !$omp end do
+    deallocate (jl,wa,wb,wc,wd,we,w3x,w3y,w3z,wxj,wyj,wzj)
+    !$omp end parallel
 !      if (pr) call timer%measure(2)
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
@@ -342,27 +369,34 @@ contains  !> MODULE PROCEDURES START HERE
 ! ES part
 !!!!!!!!
 !      if (pr) call timer%measure(6,'EEQ gradient')
-    !$omp parallel do default(none) reduction (+:g) &
-    !$omp shared(topo,nlist,n,sqrab,srab,eeqtmp,xyz,at) &
-    !$omp private(i,j,k,ij,r3,r2,rab,gammij,erff,dd,gacc)
+    !> Row-wise: the pair terms of atom i with all j < i are computed by es_row from
+    !> contiguous data (coordinates per component, the packed pair arrays) in loops
+    !> without dependencies between iterations; the exponentials are evaluated in a
+    !> scalar loop in between. Every term has the same value and is added in the same
+    !> order as in the former loop over pairs.
+    !$omp parallel default(none) reduction (+:g) &
+    !$omp shared(nlist,n,sqrab,srab,eeqtmp,xs,ys,zs) &
+    !$omp private(i,k,gacc,wa,wb,w3x,w3y,w3z,gsx,gsy,gsz)
+    allocate (wa(n),wb(n),w3x(n),w3y(n),w3z(n))
+    allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
+    !$omp do
     do i = 1,n
+      if (i .eq. 1) cycle
       k = i*(i-1)/2
-      gacc = 0.0_wp
-      do j = 1,i-1
-        ij = k+j
-        r2 = sqrab(ij)
-        rab = srab(ij)
-        gammij = eeqtmp(1,ij)
-        erff = eeqtmp(2,ij)
-        dd = (2.0d0*gammij*exp(-gammij**2*r2) &
-           & /(sqrtpi*r2)-erff/(rab*r2))*nlist%q(i)*nlist%q(j)
-        r3 = (xyz(:,i)-xyz(:,j))*dd
-        gacc = gacc+r3                     !> g(:,i) = g(:,i)+r3
-        g(:,j) = g(:,j)-r3
-      end do
-      g(:,i) = g(:,i)+gacc
+      call es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
+         &        eeqtmp(1,k+1),wa,wb,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
+      gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
+      gsy(i) = gsy(i)+gacc(2)
+      gsz(i) = gsz(i)+gacc(3)
     end do
-    !$omp end parallel do
+    !$omp end do
+    do i = 1,n
+      g(1,i) = g(1,i)+gsx(i)
+      g(2,i) = g(2,i)+gsy(i)
+      g(3,i) = g(3,i)+gsz(i)
+    end do
+    deallocate (wa,wb,w3x,w3y,w3z,gsx,gsy,gsz)
+    !$omp end parallel
     if (.not.pr) deallocate (eeqtmp)
 
 #ifdef WITH_GBSA
@@ -1365,20 +1399,19 @@ contains  !> MODULE PROCEDURES START HERE
 !> setup A matrix
     !$omp parallel default(none) &
     !$omp shared(topo,n,sqrab,r,eeqtmp,A,at) &
-    !$omp private(i,j,k,ij,gammij,tmp)
+    !$omp private(i,j,k)
     !$omp do schedule(dynamic)
     do i = 1,n
       A(i,i) = tsqrt2pi/sqrt(topo%alpeeq(i))+topo%gameeq(i) ! J of i
       k = i*(i-1)/2
-      do j = 1,i-1
-        ij = k+j
-        gammij = 1./sqrt(topo%alpeeq(i)+topo%alpeeq(j)) ! squared above
-        tmp = erf(gammij*r(ij))
-        eeqtmp(1,ij) = gammij
-        eeqtmp(2,ij) = tmp
-        A(j,i) = tmp/r(ij)
-        A(i,j) = A(j,i)
-      end do
+      if (i .gt. 1) then
+        !> row of atom i: gammij and erf(gammij*r)/r for all j < i (the loops around
+        !> the scalar erf vectorize; same values as from a loop over the pairs)
+        call eeq_row(i-1,topo%alpeeq(i),topo%alpeeq,r(k+1),eeqtmp(1,k+1),A(1,i))
+        do j = 1,i-1
+          A(i,j) = A(j,i)
+        end do
+      end if
     end do
     !$omp enddo
     !$omp end parallel
@@ -1446,6 +1479,114 @@ contains  !> MODULE PROCEDURES START HERE
 !ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
 !> subroutine for case 1: A...H...B
+  subroutine eeq_row(m,alpi,alpj,r,eeq,acol)
+!> EEQ matrix elements of atom i with j = 1..m: eeq(1,j) = gammij = 1/sqrt(alp_i+alp_j),
+!> eeq(2,j) = erf(gammij*r_ij) and acol(j) = eeq(2,j)/r_ij. The error functions are
+!> evaluated by the scalar erf in a loop of their own.
+    implicit none
+    integer,intent(in) :: m
+    real(wp),intent(in) :: alpi,alpj(m),r(m)
+    real(wp),intent(out) :: eeq(2,m),acol(m)
+    integer :: j
+    !$omp simd
+    do j = 1,m
+      eeq(1,j) = 1./sqrt(alpi+alpj(j)) ! squared above
+      eeq(2,j) = eeq(1,j)*r(j)
+    end do
+    !GCC$ NOVECTOR
+    do j = 1,m
+      eeq(2,j) = erf(eeq(2,j))
+    end do
+    !$omp simd
+    do j = 1,m
+      acol(j) = eeq(2,j)/r(j)
+    end do
+  end subroutine eeq_row
+
+  subroutine rep_row(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,rab,alp,zj_rep,ex,e,r3x,r3y,r3z)
+!> Non-bonded repulsion of atom i with m partners, as in the pair loop this replaces:
+!> t16 = rab**1.5, t8 = t16*alp, t26 = exp(-t8)*repz(i)*repz(j)*repscal, energy
+!> e = t26/rab and r3 = (r_i-r_j)*t26*(1.5*t8+1)/t16**2. ex is a work array. The
+!> exponentials are evaluated by the scalar exp in a loop of their own, so that the
+!> loops around it vectorize and the values stay those of the pair loop.
+    implicit none
+    integer,intent(in) :: m
+    real(wp),intent(in) :: xi,yi,zi,zi_rep,repscal
+    real(wp),intent(in) :: xj(m),yj(m),zj(m),rab(m),alp(m),zj_rep(m)
+    real(wp),intent(inout) :: ex(m)
+    real(wp),intent(out) :: e(m),r3x(m),r3y(m),r3z(m)
+    integer :: k
+    real(wp) :: t8,t16,t19,t26,t27
+
+    !$omp simd private(t16)
+    do k = 1,m
+      t16 = rab(k)*sqrt(rab(k))
+      ex(k) = -(t16*alp(k))
+    end do
+    !GCC$ NOVECTOR
+    do k = 1,m
+      ex(k) = exp(ex(k))
+    end do
+    !$omp simd private(t8,t16,t19,t26,t27)
+    do k = 1,m
+      t16 = rab(k)*sqrt(rab(k)) !> r2**0.75, without a pow() call
+      t19 = t16*t16
+      t8 = t16*alp(k)
+      t26 = ex(k)*zi_rep*zj_rep(k)*repscal
+      e(k) = t26/rab(k)
+      t27 = t26*(1.5d0*t8+1.0d0)/t19
+      r3x(k) = (xi-xj(k))*t27
+      r3y(k) = (yi-yj(k))*t27
+      r3z(k) = (zi-zj(k))*t27
+    end do
+  end subroutine rep_row
+
+  subroutine es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,eeq,ea,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc)
+!> EEQ pair terms of atom i (coordinates xi, yi, zi, charge qi) with its partners
+!> j = 1..m, as in the pair loop this replaces: dd = (2*gam*exp(-gam**2*r2)/(sqrtpi*r2)
+!> - erf/(rab*r2))*qi*qj and r3 = (r_i-r_j)*dd, with eeq(1,j) = gam, eeq(2,j) = erf(gam*rab).
+!> r3 is subtracted from the per-component gradients gsx, gsy, gsz of the partners;
+!> gacc returns its sum over j (in the order of j) for atom i. ea, ex, r3x, r3y, r3z
+!> are work arrays. The exponentials are evaluated by the scalar exp in a loop of
+!> their own, so that the loops around it vectorize and the values stay those of
+!> the pair loop.
+    implicit none
+    integer,intent(in) :: m
+    real(wp),intent(in) :: xi,yi,zi,qi
+    real(wp),intent(in) :: xj(m),yj(m),zj(m),qj(m),r2(m),rab(m),eeq(2,m)
+    real(wp),intent(inout) :: ea(m),ex(m),r3x(m),r3y(m),r3z(m)
+    real(wp),intent(inout) :: gsx(m),gsy(m),gsz(m)
+    real(wp),intent(out) :: gacc(3)
+    integer :: j
+    real(wp) :: dd
+
+    !$omp simd
+    do j = 1,m
+      ea(j) = -eeq(1,j)**2*r2(j)
+    end do
+    !GCC$ NOVECTOR
+    do j = 1,m
+      ex(j) = exp(ea(j))
+    end do
+    !$omp simd private(dd)
+    do j = 1,m
+      dd = (2.0d0*eeq(1,j)*ex(j) &
+         & /(sqrtpi*r2(j))-eeq(2,j)/(rab(j)*r2(j)))*qi*qj(j)
+      r3x(j) = (xi-xj(j))*dd
+      r3y(j) = (yi-yj(j))*dd
+      r3z(j) = (zi-zj(j))*dd
+      gsx(j) = gsx(j)-r3x(j)
+      gsy(j) = gsy(j)-r3y(j)
+      gsz(j) = gsz(j)-r3z(j)
+    end do
+    gacc = 0.0_wp
+    do j = 1,m
+      gacc(1) = gacc(1)+r3x(j)
+      gacc(2) = gacc(2)+r3y(j)
+      gacc(3) = gacc(3)+r3z(j)
+    end do
+  end subroutine es_row
+
   pure elemental function hbpow(x,a) result(y)
 !> x**a for the distance damping of the HB and XB terms. The exponent (hbalp) is 6 in
 !> GFN-FF, for which three multiplications replace the pow() call.
