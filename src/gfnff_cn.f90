@@ -244,31 +244,88 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(in)  :: thr2
     real(wp),intent(inout) :: g(3,n)
     real(wp) :: wl(n)
-    integer  :: i,j,ii
-    real(wp) :: r,r0,dr,thr,derivative,f,rij(3),gacc(3)
-    real(wp),parameter :: kn = -7.5_wp
-    real(wp),parameter :: sqrtpi = 1.77245385091_wp
+    integer  :: i,j,ii,k,m
+    real(wp) :: r,thr,gacc(3),rci
+    integer  :: jl(n)
+    real(wp) :: wr(n),wr0(n),wf(n),wx(n),wy(n),wz(n),we(n),px(n),py(n),pz(n)
     thr = sqrt(thr2)
     do i = 1,n
       wl(i) = w(i)*dlogdcn(i)
     end do
+    !> Row-wise: the partners j < i within the cutoff are collected, logcn_grad_row
+    !> computes their terms in loops without dependencies between iterations (the
+    !> exponentials in a scalar loop in between), and the terms are added in the order of
+    !> j: the same values in the same order as in a loop over the pairs.
     do i = 2,n
       ii = i*(i-1)/2
-      gacc = 0.0_wp
+      rci = param%rcov(at(i))
+      m = 0
       do j = 1,i-1
         r = rab(ii+j)
         if (r .gt. thr) cycle
-        r0 = (param%rcov(at(i))+param%rcov(at(j)))
-        dr = (r-r0)/r0
-        derivative = kn/sqrtpi*exp(-kn**2*dr*dr)/r0
-        rij = derivative*(xyz(:,j)-xyz(:,i))/r
-        f = wl(i)+wl(j)
-        g(:,j) = g(:,j)+f*rij
-        gacc = gacc-f*rij
+        m = m+1
+        jl(m) = j
+        wr(m) = r
+        wr0(m) = (rci+param%rcov(at(j)))
+        wf(m) = wl(i)+wl(j)
+        wx(m) = xyz(1,j)
+        wy(m) = xyz(2,j)
+        wz(m) = xyz(3,j)
+      end do
+      if (m .eq. 0) cycle
+      call logcn_grad_row(m,xyz(1,i),xyz(2,i),xyz(3,i),wx,wy,wz,wr,wr0,wf,we,px,py,pz)
+      gacc = 0.0_wp
+      do k = 1,m
+        j = jl(k)
+        g(1,j) = g(1,j)+px(k)
+        g(2,j) = g(2,j)+py(k)
+        g(3,j) = g(3,j)+pz(k)
+        gacc(1) = gacc(1)-px(k)
+        gacc(2) = gacc(2)-py(k)
+        gacc(3) = gacc(3)-pz(k)
       end do
       g(:,i) = g(:,i)+gacc
     end do
   end subroutine gfnff_logcn_grad
+
+!========================================================================================!
+
+  subroutine logcn_grad_row(m,xi,yi,zi,xj,yj,zj,r,r0,f,ex,px,py,pz)
+!*****************************************************************
+!* Terms of gfnff_logcn_grad of atom i with m partners j:
+!*   p = f * derfCN/dr * (r_j - r_i)/r,
+!*   derfCN/dr = kn/sqrtpi*exp(-kn**2*dr**2)/r0, dr = (r-r0)/r0.
+!* ex is a work array. The exponentials are evaluated by the
+!* scalar exp in a loop of their own, so that the loops around
+!* it vectorize and the values stay those of a loop over pairs.
+!*****************************************************************
+    implicit none
+    integer,intent(in) :: m
+    real(wp),intent(in) :: xi,yi,zi
+    real(wp),intent(in) :: xj(m),yj(m),zj(m),r(m),r0(m),f(m)
+    real(wp),intent(inout) :: ex(m)
+    real(wp),intent(out) :: px(m),py(m),pz(m)
+    integer :: k
+    real(wp) :: dr,derivative
+    real(wp),parameter :: kn = -7.5_wp
+    real(wp),parameter :: sqrtpi = 1.77245385091_wp
+    !$omp simd private(dr)
+    do k = 1,m
+      dr = (r(k)-r0(k))/r0(k)
+      ex(k) = -kn**2*dr*dr
+    end do
+    !GCC$ NOVECTOR
+    do k = 1,m
+      ex(k) = exp(ex(k))
+    end do
+    !$omp simd private(derivative)
+    do k = 1,m
+      derivative = kn/sqrtpi*ex(k)/r0(k)
+      px(k) = f(k)*(derivative*(xj(k)-xi)/r(k))
+      py(k) = f(k)*(derivative*(yj(k)-yi)/r(k))
+      pz(k) = f(k)*(derivative*(zj(k)-zi)/r(k))
+    end do
+  end subroutine logcn_grad_row
 
 end module gfnff_cn
 
