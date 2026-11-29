@@ -1493,9 +1493,16 @@ contains  !> MODULE PROCEDURES START HERE
       eeq(1,j) = 1./sqrt(alpi+alpj(j)) ! squared above
       eeq(2,j) = eeq(1,j)*r(j)
     end do
+    !> erf(x) is exactly 1 in double precision from x = 5.93 on (1-erf(x) is less than
+    !> half a unit in the last place of 1), i.e. for pairs further apart than about
+    !> 9 bohr, which is most pairs of a larger molecule: no call for x >= 6.
     !GCC$ NOVECTOR
     do j = 1,m
-      eeq(2,j) = erf(eeq(2,j))
+      if (eeq(2,j) .lt. 6.0_wp) then
+        eeq(2,j) = erf(eeq(2,j))
+      else
+        eeq(2,j) = 1.0_wp
+      end if
     end do
     !$omp simd
     do j = 1,m

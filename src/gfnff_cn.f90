@@ -209,6 +209,10 @@ contains  !> MODULE PROCEDURES START HERE
         if (r .gt. thr) cycle
         r0 = (param%rcov(at(i))+param%rcov(at(j)))
         dr = (r-r0)/r0
+        !> erf(x) is exactly -1 in double precision for x <= -5.93 (1+erf(x) is less
+        !> than half a unit in the last place of 1), so a pair adds exactly zero
+        !> beyond r = 1.8*r0, which is most pairs within the cutoff: no call there.
+        if (kn*dr .le. -6.0_wp) cycle
         erfCN = 0.5_wp*(1.0_wp+erf(kn*dr))
         cn(i) = cn(i)+erfCN
         cn(j) = cn(j)+erfCN
