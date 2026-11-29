@@ -12,7 +12,7 @@ srcs += files(
    'gfnff_helpers.f90',
    'gfnff_fraghess.f90',
    'gfnff_rab.f90',
-   'gfnff_cn.f90',
+   'gfnff_cn.F90',
    'gfnff_gdisp0.f90',
    'gfnff_qm.f90',
    'gfnff_ini2.f90',

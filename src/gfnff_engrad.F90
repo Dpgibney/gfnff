@@ -1483,6 +1483,11 @@ contains  !> MODULE PROCEDURES START HERE
 !> EEQ matrix elements of atom i with j = 1..m: eeq(1,j) = gammij = 1/sqrt(alp_i+alp_j),
 !> eeq(2,j) = erf(gammij*r_ij) and acol(j) = eeq(2,j)/r_ij. The error functions are
 !> evaluated by the scalar erf in a loop of their own.
+!>
+!> WITH_VECMATH (a build option, off by default) vectorizes the exp/erf loops of the row
+!> kernels (eeq_row, rep_row, es_row, logcn_grad_row) with the vector functions of the
+!> math library. Those differ from the scalar functions in the last bits, so
+!> results are no longer bit-identical to the default build, only equal to rounding.
     implicit none
     integer,intent(in) :: m
     real(wp),intent(in) :: alpi,alpj(m),r(m)
@@ -1493,6 +1498,13 @@ contains  !> MODULE PROCEDURES START HERE
       eeq(1,j) = 1./sqrt(alpi+alpj(j)) ! squared above
       eeq(2,j) = eeq(1,j)*r(j)
     end do
+#ifdef WITH_VECMATH
+    !> vector erf for the whole row
+    !$omp simd
+    do j = 1,m
+      eeq(2,j) = erf(eeq(2,j))
+    end do
+#else
     !> erf(x) is exactly 1 in double precision from x = 5.93 on (1-erf(x) is less than
     !> half a unit in the last place of 1), i.e. for pairs further apart than about
     !> 9 bohr, which is most pairs of a larger molecule: no call for x >= 6.
@@ -1504,6 +1516,7 @@ contains  !> MODULE PROCEDURES START HERE
         eeq(2,j) = 1.0_wp
       end if
     end do
+#endif
     !$omp simd
     do j = 1,m
       acol(j) = eeq(2,j)/r(j)
@@ -1530,7 +1543,11 @@ contains  !> MODULE PROCEDURES START HERE
       t16 = rab(k)*sqrt(rab(k))
       ex(k) = -(t16*alp(k))
     end do
+#ifdef WITH_VECMATH
+    !$omp simd
+#else
     !GCC$ NOVECTOR
+#endif
     do k = 1,m
       ex(k) = exp(ex(k))
     end do
@@ -1571,7 +1588,11 @@ contains  !> MODULE PROCEDURES START HERE
     do j = 1,m
       ea(j) = -eeq(1,j)**2*r2(j)
     end do
+#ifdef WITH_VECMATH
+    !$omp simd
+#else
     !GCC$ NOVECTOR
+#endif
     do j = 1,m
       ex(j) = exp(ea(j))
     end do

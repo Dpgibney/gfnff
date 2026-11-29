@@ -39,6 +39,7 @@ set(module-dir "${module-dir}" PARENT_SCOPE)
 # Custom options
 option(WITH_OpenMP "Enable OpenMP support"    TRUE)
 option(WITH_GBSA   "Build with implicit solvation support" TRUE)
+option(WITH_VECMATH "Vector exp/erf in the pair kernels (results equal to rounding only)" FALSE)
 option(WITH_TESTS  "Enable test binary build" TRUE)
 option(build_exe   "Build an executable"      FALSE)
 # For python bindings install scikit-build and pybind11

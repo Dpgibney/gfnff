@@ -14,7 +14,7 @@ list(APPEND srcs
    "${dir}/gfnff_helpers.f90"
    "${dir}/gfnff_fraghess.f90"
    "${dir}/gfnff_rab.f90"
-   "${dir}/gfnff_cn.f90"
+   "${dir}/gfnff_cn.F90"
    "${dir}/gfnff_gdisp0.f90"
    "${dir}/gfnff_qm.f90"
    "${dir}/gfnff_ini2.f90"

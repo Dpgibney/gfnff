@@ -47,4 +47,10 @@ option(
   value: true,
   description: 'build with GBSA/ALPB support',
 )
+option(
+  'vecmath',
+  type: 'boolean',
+  value: false,
+  description: 'vector exp/erf in the pair kernels (faster, results equal to rounding only)',
+)
 

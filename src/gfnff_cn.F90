@@ -302,6 +302,8 @@ contains  !> MODULE PROCEDURES START HERE
 !* ex is a work array. The exponentials are evaluated by the
 !* scalar exp in a loop of their own, so that the loops around
 !* it vectorize and the values stay those of a loop over pairs.
+!* With WITH_VECMATH that loop is vectorized as well (vector exp
+!* of the math library: the values differ in the last bits).
 !*****************************************************************
     implicit none
     integer,intent(in) :: m
@@ -318,7 +320,11 @@ contains  !> MODULE PROCEDURES START HERE
       dr = (r(k)-r0(k))/r0(k)
       ex(k) = -kn**2*dr*dr
     end do
+#ifdef WITH_VECMATH
+    !$omp simd
+#else
     !GCC$ NOVECTOR
+#endif
     do k = 1,m
       ex(k) = exp(ex(k))
     end do

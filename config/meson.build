@@ -164,3 +164,10 @@ add_project_arguments('-DWITH_GBSA', language: 'fortran')
 #subdir('gbsa')
 endif
 
+## ========================================= ##
+## Vector math functions in the pair kernels
+## ========================================= ##
+if get_option('vecmath')
+add_project_arguments('-DWITH_VECMATH', language: 'fortran')
+endif
+
