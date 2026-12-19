@@ -88,15 +88,19 @@ module gfnff_vecmath
 
     !> Non-bonded repulsion of atom i with its partners j = 1..m as they are stored:
     !> energies e and r3 = dE/dr_i per partner (zero for the partners beyond the
-    !> cutoff or bonded to i), r3 added to gsx, gsy, gsz of the partners.
+    !> cutoff or bonded to i), r3 added to gsx, gsy, gsz of the partners. The
+    !> energies are added to erep and gacc = -sum(r3) is returned (the gradient of
+    !> atom i), both in the order of the partners.
     subroutine gfnff_k_rep_dense(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,r2,rab,alp,zj_rep,bp,thr, &
-       &                         ex,e,r3x,r3y,r3z,gsx,gsy,gsz) bind(C,name="gfnff_k_rep_dense")
+       &                         ex,e,r3x,r3y,r3z,gsx,gsy,gsz,erep,gacc) bind(C,name="gfnff_k_rep_dense")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),value :: xi,yi,zi,zi_rep,repscal,thr
       real(c_double),intent(in) :: xj(*),yj(*),zj(*),r2(*),rab(*),alp(*),zj_rep(*)
       integer(c_int),intent(in) :: bp(*)
       real(c_double),intent(inout) :: ex(*),e(*),r3x(*),r3y(*),r3z(*),gsx(*),gsy(*),gsz(*)
+      real(c_double),intent(inout) :: erep
+      real(c_double),intent(out) :: gacc(3)
     end subroutine gfnff_k_rep_dense
 
     !> The same for m partners that were collected: e and r3 only.
@@ -111,13 +115,14 @@ module gfnff_vecmath
 
     !> EEQ pair terms of atom i with j = 1..m: r3 per partner, subtracted from gsx,
     !> gsy, gsz of the partners. eeq(1,j) = gammij, eeq(2,j) = erf(gammij*rab).
-    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,eeq,ex,r3x,r3y,r3z,gsx,gsy,gsz) &
+    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,eeq,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc) &
        &       bind(C,name="gfnff_k_es_row")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),value :: xi,yi,zi,qi
       real(c_double),intent(in) :: xj(*),yj(*),zj(*),qj(*),r2(*),rab(*),eeq(2,*)
       real(c_double),intent(inout) :: ex(*),r3x(*),r3y(*),r3z(*),gsx(*),gsy(*),gsz(*)
+      real(c_double),intent(out) :: gacc(3)
     end subroutine gfnff_k_es_row
 
     !> EEQ matrix elements of atom i with j = 1..m: eeq(1,j) = gam(j),

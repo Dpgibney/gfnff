@@ -14,6 +14,7 @@ srcs += files(
    'gfnff_rab.f90',
    'gfnff_vexp.c',
    'gfnff_verf.c',
+   'gfnff_vpow.c',
    'gfnff_kernels.c',
    'gfnff_vecmath.f90',
    'gfnff_cn.F90',

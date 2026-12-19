@@ -40,8 +40,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* exp, erf and pow of an array with the values of the C library
+   (gfnff_vexp.c, gfnff_verf.c, gfnff_vpow.c) */
 void gfnff_vexp (int n, double *x);
 void gfnff_verf (int n, double *x);
+void gfnff_vpow (int n, double *x, double y);
 
 #if defined(__GNUC__) && !defined(__clang__)
 /* No a*b+c as one operation (it rounds once instead of twice); vector code for
@@ -93,6 +96,14 @@ typedef const double *restrict cdp; /* an input array */
 typedef double *restrict dp;        /* an output or work array */
 typedef const int *restrict cip;
 
+/* Some sums over the partners of an atom must be formed in the order of the
+   partners (a sum of floating-point numbers depends on its order), one
+   addition after the other, each waiting for the one before.  The kernels
+   that return such sums compute the terms of K_CHUNK partners as vector code
+   and then add them, so that the processor works on the terms of the next
+   partners while the additions wait.  */
+#define K_CHUNK 8
+
 /* ------------------------------------------------------------------------- */
 /* Distances of atom i (at xi, yi, zi) to its partners j = 0..m-1: r2[j] the
    squared distance and r[j] the distance.  Returns the number of partners
@@ -139,11 +150,47 @@ count_le_body (int m, cdp r2, double thr)
    as a floating-point number: the form that becomes vector code with SSE2
    too.)  */
 
+#define REP_PAIR(k)                                                           \
+  {                                                                           \
+    double t16 = e[k];                                                        \
+    double t19 = t16 * t16;                                                   \
+    double t8 = t16 * alp[k];                                                 \
+    double t26 = ((ex[k] * zi_rep) * zj_rep[k]) * repscal;                    \
+    double t27 = (t26 * (1.5 * t8 + 1.0)) / t19;                              \
+    double ee = t26 / rab[k];                                                 \
+    double px = (xi - xj[k]) * t27;                                           \
+    double py = (yi - yj[k]) * t27;                                           \
+    double pz = (zi - zj[k]) * t27;                                           \
+    double bonded = (double) bp[k];                                           \
+    double in = (r2[k] <= thr) ? 1.0 : 0.0;                                   \
+    in = (bonded != 1.0) ? in : 0.0;                                          \
+    ee = (in != 0.0) ? ee : 0.0;                                              \
+    px = (in != 0.0) ? px : 0.0;                                              \
+    py = (in != 0.0) ? py : 0.0;                                              \
+    pz = (in != 0.0) ? pz : 0.0;                                              \
+    e[k] = ee;                                                                \
+    r3x[k] = px;                                                              \
+    r3y[k] = py;                                                              \
+    r3z[k] = pz;                                                              \
+    gsx[k] = gsx[k] + px;                                                     \
+    gsy[k] = gsy[k] + py;                                                     \
+    gsz[k] = gsz[k] + pz;                                                     \
+  }
+
+/* the sums in the order of the partners: energy and gradient of atom i */
+#define REP_SUMS(k)                                                           \
+  {                                                                           \
+    er += e[k];                                                               \
+    ax -= r3x[k];                                                             \
+    ay -= r3y[k];                                                             \
+    az -= r3z[k];                                                             \
+  }
+
 ALWAYS_INLINE void
 rep_dense_body (int m, double xi, double yi, double zi, double zi_rep,
                 double repscal, cdp xj, cdp yj, cdp zj, cdp r2, cdp rab,
                 cdp alp, cdp zj_rep, cip bp, double thr, dp ex, dp e, dp r3x,
-                dp r3y, dp r3z, dp gsx, dp gsy, dp gsz)
+                dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp erep, dp gacc)
 {
   SIMD_LOOP
   for (int k = 0; k < m; k++)
@@ -157,33 +204,27 @@ rep_dense_body (int m, double xi, double yi, double zi, double zi_rep,
       ex[k] = v;
     }
   gfnff_vexp (m, ex);
-  SIMD_LOOP
-  for (int k = 0; k < m; k++)
+  /* the terms of K_CHUNK partners, then their part of the ordered sums (see
+     K_CHUNK) */
+  double er = *erep, ax = 0.0, ay = 0.0, az = 0.0;
+  int k0 = 0;
+  for (; k0 + K_CHUNK <= m; k0 += K_CHUNK)
     {
-      double t16 = e[k];
-      double t19 = t16 * t16;
-      double t8 = t16 * alp[k];
-      double t26 = ((ex[k] * zi_rep) * zj_rep[k]) * repscal;
-      double t27 = (t26 * (1.5 * t8 + 1.0)) / t19;
-      double ee = t26 / rab[k];
-      double px = (xi - xj[k]) * t27;
-      double py = (yi - yj[k]) * t27;
-      double pz = (zi - zj[k]) * t27;
-      double bonded = (double) bp[k];
-      double in = (r2[k] <= thr) ? 1.0 : 0.0;
-      in = (bonded != 1.0) ? in : 0.0;
-      ee = (in != 0.0) ? ee : 0.0;
-      px = (in != 0.0) ? px : 0.0;
-      py = (in != 0.0) ? py : 0.0;
-      pz = (in != 0.0) ? pz : 0.0;
-      e[k] = ee;
-      r3x[k] = px;
-      r3y[k] = py;
-      r3z[k] = pz;
-      gsx[k] = gsx[k] + px;
-      gsy[k] = gsy[k] + py;
-      gsz[k] = gsz[k] + pz;
+      SIMD_LOOP
+      for (int k = k0; k < k0 + K_CHUNK; k++)
+        REP_PAIR (k)
+      for (int k = k0; k < k0 + K_CHUNK; k++)
+        REP_SUMS (k)
     }
+  SIMD_LOOP
+  for (int k = k0; k < m; k++)
+    REP_PAIR (k)
+  for (int k = k0; k < m; k++)
+    REP_SUMS (k)
+  *erep = er;
+  gacc[0] = ax;
+  gacc[1] = ay;
+  gacc[2] = az;
 }
 
 /* The same for m partners that were collected (all of them count): e and r3
@@ -229,10 +270,28 @@ rep_list_body (int m, double xi, double yi, double zi, double zi_rep,
 
 static const double k_sqrtpi = 1.77245385091;
 
+#define ES_PAIR(j)                                                            \
+  {                                                                           \
+    double g = eeq[2 * (j)], erfv = eeq[2 * (j) + 1];                         \
+    double dd = ((((2.0 * g) * ex[j]) / (k_sqrtpi * r2[j])                    \
+                  - erfv / (rab[j] * r2[j]))                                  \
+                 * qi)                                                        \
+                * qj[j];                                                      \
+    double px = (xi - xj[j]) * dd;                                            \
+    double py = (yi - yj[j]) * dd;                                            \
+    double pz = (zi - zj[j]) * dd;                                            \
+    r3x[j] = px;                                                              \
+    r3y[j] = py;                                                              \
+    r3z[j] = pz;                                                              \
+    gsx[j] = gsx[j] - px;                                                     \
+    gsy[j] = gsy[j] - py;                                                     \
+    gsz[j] = gsz[j] - pz;                                                     \
+  }
+
 ALWAYS_INLINE void
 es_row_body (int m, double xi, double yi, double zi, double qi, cdp xj,
              cdp yj, cdp zj, cdp qj, cdp r2, cdp rab, cdp eeq, dp ex, dp r3x,
-             dp r3y, dp r3z, dp gsx, dp gsy, dp gsz)
+             dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp gacc)
 {
   SIMD_LOOP
   for (int j = 0; j < m; j++)
@@ -242,24 +301,34 @@ es_row_body (int m, double xi, double yi, double zi, double qi, cdp xj,
       ex[j] = v > -100.0 ? v : -100.0;
     }
   gfnff_vexp (m, ex);
-  SIMD_LOOP
-  for (int j = 0; j < m; j++)
+  /* the terms of K_CHUNK partners, then their part of the ordered sums (see
+     K_CHUNK) */
+  double ax = 0.0, ay = 0.0, az = 0.0;
+  int j0 = 0;
+  for (; j0 + K_CHUNK <= m; j0 += K_CHUNK)
     {
-      double g = eeq[2 * j], erfv = eeq[2 * j + 1];
-      double dd = ((((2.0 * g) * ex[j]) / (k_sqrtpi * r2[j])
-                    - erfv / (rab[j] * r2[j]))
-                   * qi)
-                  * qj[j];
-      double px = (xi - xj[j]) * dd;
-      double py = (yi - yj[j]) * dd;
-      double pz = (zi - zj[j]) * dd;
-      r3x[j] = px;
-      r3y[j] = py;
-      r3z[j] = pz;
-      gsx[j] = gsx[j] - px;
-      gsy[j] = gsy[j] - py;
-      gsz[j] = gsz[j] - pz;
+      SIMD_LOOP
+      for (int j = j0; j < j0 + K_CHUNK; j++)
+        ES_PAIR (j)
+      for (int j = j0; j < j0 + K_CHUNK; j++)
+        {
+          ax += r3x[j];
+          ay += r3y[j];
+          az += r3z[j];
+        }
     }
+  SIMD_LOOP
+  for (int j = j0; j < m; j++)
+    ES_PAIR (j)
+  for (int j = j0; j < m; j++)
+    {
+      ax += r3x[j];
+      ay += r3y[j];
+      az += r3z[j];
+    }
+  gacc[0] = ax;
+  gacc[1] = ay;
+  gacc[2] = az;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -487,9 +556,7 @@ batm_body (int n, int ld, cdp in, dp out)
   SIMD_LOOP
   for (int t = 0; t < n; t++)
     rav3[t] = (r2ij[t] * r2jk[t]) * r2ik[t];
-  /* the pow of the C library, one after the other */
-  for (int t = 0; t < n; t++)
-    rav3[t] = pow (rav3[t], 1.5);
+  gfnff_vpow (n, rav3, 1.5);
   SIMD_LOOP
   for (int t = 0; t < n; t++)
     {
@@ -540,10 +607,11 @@ batm_body (int n, int ld, cdp in, dp out)
 #define P_REPD                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
    cdp xj, cdp yj, cdp zj, cdp r2, cdp rab, cdp alp, cdp zj_rep, cip bp,      \
-   double thr, dp ex, dp e, dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz)
+   double thr, dp ex, dp e, dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz,   \
+   dp erep, dp gacc)
 #define A_REPD                                                                \
   (m, xi, yi, zi, zi_rep, repscal, xj, yj, zj, r2, rab, alp, zj_rep, bp, thr, \
-   ex, e, r3x, r3y, r3z, gsx, gsy, gsz)
+   ex, e, r3x, r3y, r3z, gsx, gsy, gsz, erep, gacc)
 #define P_REPL                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
    cdp xj, cdp yj, cdp zj, cdp rab, cdp alp, cdp zj_rep, dp ex, dp e, dp r3x, \
@@ -554,10 +622,10 @@ batm_body (int n, int ld, cdp in, dp out)
 #define P_ES                                                                  \
   (int m, double xi, double yi, double zi, double qi, cdp xj, cdp yj, cdp zj, \
    cdp qj, cdp r2, cdp rab, cdp eeq, dp ex, dp r3x, dp r3y, dp r3z, dp gsx,   \
-   dp gsy, dp gsz)
+   dp gsy, dp gsz, dp gacc)
 #define A_ES                                                                  \
   (m, xi, yi, zi, qi, xj, yj, zj, qj, r2, rab, eeq, ex, r3x, r3y, r3z, gsx,   \
-   gsy, gsz)
+   gsy, gsz, gacc)
 #define P_EEQ (int m, cdp gam, cdp r, dp eeq, dp acol)
 #define A_EEQ (m, gam, r, eeq, acol)
 #define P_D3                                                                  \

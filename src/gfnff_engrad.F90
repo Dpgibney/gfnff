@@ -303,7 +303,7 @@ contains  !> MODULE PROCEDURES START HERE
         nrp = iat-1
         call gfnff_k_rep_dense(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln,xs,ys,zs, &
            &                   sqrab(m+1),srab(m+1),topo%alphanb(m+1),zrp,topo%bpair(m+1),repthr, &
-           &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz)
+           &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz,erep,gacc)
       else
         nrp = 0
         do jat = 1,iat-1
@@ -329,14 +329,14 @@ contains  !> MODULE PROCEDURES START HERE
           gsy(jat) = gsy(jat)+w3y(k)
           gsz(jat) = gsz(jat)+w3z(k)
         end do
+        gacc = 0.0_wp
+        do k = 1,nrp
+          erep = erep+we(k) !energy
+          gacc(1) = gacc(1)-w3x(k)           !> g(:,iat) = g(:,iat)-r3
+          gacc(2) = gacc(2)-w3y(k)
+          gacc(3) = gacc(3)-w3z(k)
+        end do
       end if
-      gacc = 0.0_wp
-      do k = 1,nrp
-        erep = erep+we(k) !energy
-        gacc(1) = gacc(1)-w3x(k)           !> g(:,iat) = g(:,iat)-r3
-        gacc(2) = gacc(2)-w3y(k)
-        gacc(3) = gacc(3)-w3z(k)
-      end do
       gsx(iat) = gsx(iat)+gacc(1)
       gsy(iat) = gsy(iat)+gacc(2)
       gsz(iat) = gsz(iat)+gacc(3)
@@ -431,13 +431,7 @@ contains  !> MODULE PROCEDURES START HERE
       if (i .eq. 1) cycle
       k = i*(i-1)/2
       call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
-         &                eeqtmp(1,k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz)
-      gacc = 0.0_wp
-      do j = 1,i-1
-        gacc(1) = gacc(1)+w3x(j)
-        gacc(2) = gacc(2)+w3y(j)
-        gacc(3) = gacc(3)+w3z(j)
-      end do
+         &                eeqtmp(1,k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
       gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
       gsy(i) = gsy(i)+gacc(2)
       gsz(i) = gsz(i)+gacc(3)

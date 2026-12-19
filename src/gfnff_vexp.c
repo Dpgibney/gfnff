@@ -75,8 +75,11 @@ vexp_scalar (int n, double *x)
 #define C5 0x1.1111167a4d017p-7
 
 /* 2^(k/N) ~ H[k]*(1 + T[k]) for k = 0..N-1:
-   tab[2k] = bits of T[k], tab[2k+1] = bits of H[k] - (k << 52)/N */
-static const uint64_t exptab[2 * EXP_N] __attribute__ ((aligned (64))) = {
+   tab[2k] = bits of T[k], tab[2k+1] = bits of H[k] - (k << 52)/N
+   (also used by gfnff_vpow.c) */
+extern const uint64_t gfnff_exptab[2 * EXP_N] __attribute__ ((visibility ("hidden")));
+#define exptab gfnff_exptab
+const uint64_t gfnff_exptab[2 * EXP_N] __attribute__ ((aligned (64))) = {
   0x0000000000000000ull, 0x3ff0000000000000ull, 0x3c9b3b4f1a88bf6eull, 0x3feff63da9fb3335ull,
   0xbc7160139cd8dc5dull, 0x3fefec9a3e778061ull, 0xbc905e7a108766d1ull, 0x3fefe315e86e7f85ull,
   0x3c8cd2523567f613ull, 0x3fefd9b0d3158574ull, 0xbc8bce8023f98efaull, 0x3fefd06b29ddf6deull,
