@@ -25,6 +25,7 @@ module gfnff_vecmath
   public :: gfnff_verf,gfnff_verf_kind
   public :: gfnff_kernel_level
   public :: gfnff_k_dist_row,gfnff_k_rep_dense,gfnff_k_rep_list
+  public :: gfnff_k_hb_lists
   public :: gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_d3_row,gfnff_k_d3_dense
   public :: gfnff_k_c6_row,gfnff_k_cn_grad_row,gfnff_k_batm
   public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
@@ -79,6 +80,24 @@ module gfnff_vecmath
       integer(c_int),intent(out) :: nle
       integer(c_int) :: nin
     end function gfnff_k_dist_row
+
+    !> The lists of hydrogen bonds of gfnff_hbset0 and gfnff_hbset: for the nab pairs
+    !> ab(1:2,p) with a squared distance <= thr1 and the nh hydrogens h, the entries
+    !> (A,B,H) of list 1 (hydrogen not bonded to A or B, or A and B bonded to each
+    !> other, and the three squared distances together < thr2) and of list 2 (hydrogen
+    !> bonded to A: (A,B,H), or to B: (B,A,H), and A, B not bonded). n1, n2 are the
+    !> numbers of entries; they are written to l1, l2 only if fill /= 0. xyz(3,n),
+    !> bpair the packed triangle of the bond distances (1 = bonded).
+    subroutine gfnff_k_hb_lists(n,nab,ab,nh,h,xyz,bpair,thr1,thr2,fill,l1,l2,n1,n2) &
+       &       bind(C,name="gfnff_k_hb_lists")
+      import :: c_int,c_double
+      integer(c_int),value :: n,nab,nh,fill
+      integer(c_int),intent(in) :: ab(*),h(*),bpair(*)
+      real(c_double),intent(in) :: xyz(*)
+      real(c_double),value :: thr1,thr2
+      integer(c_int),intent(inout) :: l1(*),l2(*)
+      integer(c_int),intent(out) :: n1,n2
+    end subroutine gfnff_k_hb_lists
 
     !> Non-bonded repulsion of atom i with its partners j = 1..m as they are stored:
     !> energies e and r3 = dE/dr_i per partner (zero for the partners beyond the

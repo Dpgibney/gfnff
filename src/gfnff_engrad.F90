@@ -162,6 +162,12 @@ contains  !> MODULE PROCEDURES START HERE
     !> processor has one, and the result is then rounded differently. (gfortran
     !> keeps to them in scalar code, which all of these places are; it does not in
     !> loops that it turns into vector code.)
+    !> Where a pair is only asked whether its squared distance r2 is below a cutoff
+    !> thr (the list of the dispersion, the partners of the repulsion), the distance
+    !> r answers: the square root is rounded correctly, so it does not decrease when
+    !> its argument grows, and therefore r < sqrt(thr) only if r2 < thr and
+    !> r > sqrt(thr) only if r2 > thr. The square is formed just for r = sqrt(thr)
+    !> and for a distance that is not a number.
     real(wp),allocatable :: srab(:)
     !> partners of every atom within the cutoff of the repulsion (counted with the
     !> distances)
@@ -191,8 +197,13 @@ contains  !> MODULE PROCEDURES START HERE
     integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
     !type(tb_timer) :: timer
     real(wp) :: dispthr,cnthr,repthr,hbthr1,hbthr2
+    !> square roots of the two cutoffs and the distance of a pair, see "srab" above
+    real(wp) :: rdisp,rrep
+    logical :: within
 
     call gfnff_thresholds(accuracy,dispthr,cnthr,repthr,hbthr1,hbthr2)
+    rdisp = sqrt(dispthr)
+    rrep = sqrt(repthr)
 
     io = 0 !> return status
 
@@ -245,11 +256,21 @@ contains  !> MODULE PROCEDURES START HERE
         !> all partners: d3_gradient takes such a row without reading its pairs
         nd3 = nd3+m
       else
+        !> the pairs with a squared distance < dispthr, decided by the distance
+        !> wherever that is enough (see srab above)
         do j = 1,i-1
-          dx = xs(i)-xs(j)
-          dy = ys(i)-ys(j)
-          dz = zs(i)-zs(j)
-          if (((dx*dx)+(dy*dy))+(dz*dz) .lt. dispthr) then
+          rij = srab(ij+j)
+          if (rij .lt. rdisp) then
+            within = .true.
+          else if (rij .gt. rdisp) then
+            within = .false.
+          else
+            dx = xs(i)-xs(j)
+            dy = ys(i)-ys(j)
+            dz = zs(i)-zs(j)
+            within = ((dx*dx)+(dy*dy))+(dz*dz) .lt. dispthr
+          end if
+          if (within) then
             nd3 = nd3+1
             d3list(1,nd3) = i
             d3list(2,nd3) = j
@@ -320,9 +341,9 @@ contains  !> MODULE PROCEDURES START HERE
     !> atom iat from its own row is summed in gacc and added after the row; its entry
     !> is still zero then (later rows add to it as jat).
     !$omp parallel default(none) reduction(+:erep, g) &
-    !$omp shared(n, xs, ys, zs, zrp, srab, nrepin, repthr, param, alphanb, bpair) &
+    !$omp shared(n, xs, ys, zs, zrp, srab, nrepin, repthr, rrep, param, alphanb, bpair) &
     !$omp private(iat, jat, m, ij, k, nrp, nin, gacc, jl, wa, wb, wc, wd, we, w3x, w3y, w3z, wxj, wyj, wzj, &
-    !$omp&        gsx, gsy, gsz, dx, dy, dz)
+    !$omp&        gsx, gsy, gsz, dx, dy, dz, rij, within)
     allocate (jl(n),wa(n),wb(n),wc(n),wd(n),we(n),w3x(n),w3y(n),w3z(n),wxj(n),wyj(n),wzj(n))
     allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
     !$omp do
@@ -337,12 +358,19 @@ contains  !> MODULE PROCEDURES START HERE
            &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz,erep,gacc)
       else
         nrp = 0
+        !> the partners with a squared distance <= repthr that are not bonded to
+        !> iat, the distance deciding wherever that is enough (see srab above)
         do jat = 1,iat-1
           jl(nrp+1) = jat
-          dx = xs(iat)-xs(jat)
-          dy = ys(iat)-ys(jat)
-          dz = zs(iat)-zs(jat)
-          nrp = nrp+merge(1,0,((dx*dx)+(dy*dy))+(dz*dz) .le. repthr.and.bpair(m+jat) .ne. 1)
+          rij = srab(m+jat)
+          within = rij .lt. rrep
+          if (.not.(within.or.rij .gt. rrep)) then
+            dx = xs(iat)-xs(jat)
+            dy = ys(iat)-ys(jat)
+            dz = zs(iat)-zs(jat)
+            within = ((dx*dx)+(dy*dy))+(dz*dz) .le. repthr
+          end if
+          nrp = nrp+merge(1,0,within.and.bpair(m+jat) .ne. 1)
         end do
         if (nrp .eq. 0) cycle
         do k = 1,nrp
@@ -1785,22 +1813,12 @@ contains  !> MODULE PROCEDURES START HERE
 
     call hbonds(A,B,ca,cb,param,topo)
 
-!     A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!     A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!     B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -1809,6 +1827,16 @@ contains  !> MODULE PROCEDURES START HERE
 !     out-of-line damp
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 
@@ -1968,22 +1996,12 @@ contains  !> MODULE PROCEDURES START HERE
       rbnb(i) = sqrt(rbnb2(i))
     end do
 
-!     A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!     A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!     B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -1992,6 +2010,16 @@ contains  !> MODULE PROCEDURES START HERE
 !     out-of-line damp: A-H...B
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 
@@ -2218,22 +2246,12 @@ contains  !> MODULE PROCEDURES START HERE
       nbb = 0
     end if
 
-!> A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!> A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!> B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2242,6 +2260,16 @@ contains  !> MODULE PROCEDURES START HERE
 !> out-of-line damp: A-H...B
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 
@@ -2521,22 +2549,12 @@ contains  !> MODULE PROCEDURES START HERE
       rbnb(i) = sqrt(rbnb2(i))
     end do
 
-!> A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!> A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!> B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2545,6 +2563,16 @@ contains  !> MODULE PROCEDURES START HERE
 !> out-of-line damp: A-H...B
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 
@@ -2826,22 +2854,12 @@ contains  !> MODULE PROCEDURES START HERE
     nbc = topo%nb(20,C)
     ntors = nbc-nbb
 
-!> A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!> A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!> B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2850,6 +2868,16 @@ contains  !> MODULE PROCEDURES START HERE
 !> out-of-line damp: A-H...B
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 
@@ -3073,22 +3101,12 @@ contains  !> MODULE PROCEDURES START HERE
     nbc = topo%nb(20,C)
     ntors = nbc-nbb
 
-!> A-B distance
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+!> distances A-B, A-H, B-H
     ij = lina(A,B)
-    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
-
-!> A-H distance
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
-
-!> B-H distance
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -3097,6 +3115,16 @@ contains  !> MODULE PROCEDURES START HERE
 !> out-of-line damp: A-H...B
     expo = (param%hbacut/radab)*(rahprbh/rab-1.d0)
     if (expo .gt. 15.0d0) return ! avoid overflow
+
+!> the distance vectors and the squared distances (see srab in gfnff_eg), formed
+!> after the return: many terms leave there
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))
+
     ratio2 = exp(expo)
     outl = 2.d0/(1.d0+ratio2)
 

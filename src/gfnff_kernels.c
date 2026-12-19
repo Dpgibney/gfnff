@@ -146,6 +146,160 @@ dist_row_body (int m, double xi, double yi, double zi, cdp x, cdp y, cdp z,
 }
 
 /* ------------------------------------------------------------------------- */
+/* The lists of hydrogen bonds (gfnff_hbset0, gfnff_hbset in gfnff_ini2.f90).
+   For every pair A,B of a list of pairs whose squared distance is not above
+   a cutoff, and every hydrogen of a list of hydrogens:
+     - the hydrogen is bonded to A, and A and B are not bonded to each other:
+       an entry (A,B,H) of the list of the bonded hydrogens (list 2);
+     - else it is bonded to B, and A and B are not bonded: (B,A,H) in list 2;
+     - else, if the three squared distances, (AB + AH) + BH, are below a
+       second cutoff: (A,B,H) in list 1.
+   What belongs to one atom, its squared distances to the hydrogens and which
+   of them are bonded to it, is put into a row when the atom first appears in
+   a pair within the cutoff (hb_rows); the question for one pair is then a
+   loop over two rows.  The squared distances are the numbers of sqdist.
+
+   hb_rows: for atom a and the hydrogens h[0..m-1] (numbers from 1): r2[k],
+   the squared distance, and b[k] = 1 if bpair of the two atoms is 1 (they
+   are bonded), else 0.  bpair is the packed triangle over all pairs, the
+   pair of the atoms i >= j at j + i*(i-1)/2, counted from 1.
+   A row has mp >= m numbers, mp a multiple of HB_BLOCK: the loop over the
+   hydrogens of a pair then runs in whole blocks, which matters because m is
+   small (a few hydrogens) and the loop is run for every pair.  The numbers
+   past m belong to no hydrogen and never count: not bonded, and infinitely
+   far away.  */
+
+#define HB_BLOCK 8
+
+ALWAYS_INLINE void
+hb_rows (int m, int mp, cip h, cdp xyz, cip bpair, int a, dp r2, dp b)
+{
+  const double xa = xyz[3 * (ptrdiff_t) (a - 1)];
+  const double ya = xyz[3 * (ptrdiff_t) (a - 1) + 1];
+  const double za = xyz[3 * (ptrdiff_t) (a - 1) + 2];
+  for (int k = 0; k < m; k++)
+    {
+      const ptrdiff_t nh = h[k];
+      const double *p = xyz + 3 * (nh - 1);
+      r2[k] = sqdist (xa - p[0], ya - p[1], za - p[2]);
+      const ptrdiff_t lo = a < nh ? a : nh, hi = a < nh ? nh : a;
+      b[k] = bpair[lo + hi * (hi - 1) / 2 - 1] == 1 ? 1.0 : 0.0;
+    }
+  for (int k = m; k < mp; k++)
+    r2[k] = __builtin_inf (), b[k] = 0.0;
+}
+
+/* The loop over the pairs ab[2p], ab[2p+1], p < nab (atom numbers from 1).
+   row[a-1] is the row of atom a in r2 and b (nhp numbers each, nhp = nh
+   rounded up to a multiple of HB_BLOCK), counted from
+   1 and negative as long as the row is not filled.  *n1 and *n2 return the
+   numbers of entries of the two lists; with fill != 0 the entries are also
+   written to l1 and l2 (three atom numbers each), in the order of the pairs
+   and, within a pair, of the hydrogens.  A pair is left out if rab2 > thr1,
+   so one whose distance is not a number stays in (and gets its entries of
+   list 2), as in the Fortran loops this replaces.  */
+
+ALWAYS_INLINE void
+hb_pairs_body (int nab, cip ab, int nh, cip h, cdp xyz, cip bpair, double thr1,
+               double thr2, int *restrict row, dp r2, dp b, int fill,
+               int *restrict l1, int *restrict l2, int *restrict n1,
+               int *restrict n2)
+{
+  const int nhp = (nh + HB_BLOCK - 1) / HB_BLOCK * HB_BLOCK;
+  int tot1 = 0, tot2 = 0;
+  /* counting only: one counter per place of a block, added up at the end */
+  long long acc1[HB_BLOCK] = { 0 }, acc2[HB_BLOCK] = { 0 };
+  for (int p = 0; p < nab; p++)
+    {
+      const int i = ab[2 * p], j = ab[2 * p + 1];
+      const double *xi = xyz + 3 * (ptrdiff_t) (i - 1);
+      const double *xj = xyz + 3 * (ptrdiff_t) (j - 1);
+      const double rab2 = sqdist (xi[0] - xj[0], xi[1] - xj[1], xi[2] - xj[2]);
+      if (rab2 > thr1)
+        continue;
+      /* A and B not bonded to each other (the place of the pair as the
+         Fortran loop took it: j + i*(i-1)/2, the list has i > j) */
+      const int nb = bpair[j + (ptrdiff_t) i * (i - 1) / 2 - 1] != 1;
+      int ri = row[i - 1], rj = row[j - 1];
+      if (ri < 0)
+        {
+          ri = -ri, row[i - 1] = ri;
+          hb_rows (nh, nhp, h, xyz, bpair, i, r2 + (ptrdiff_t) (ri - 1) * nhp,
+                   b + (ptrdiff_t) (ri - 1) * nhp);
+        }
+      if (rj < 0)
+        {
+          rj = -rj, row[j - 1] = rj;
+          hb_rows (nh, nhp, h, xyz, bpair, j, r2 + (ptrdiff_t) (rj - 1) * nhp,
+                   b + (ptrdiff_t) (rj - 1) * nhp);
+        }
+      const double *restrict r2a = r2 + (ptrdiff_t) (ri - 1) * nhp;
+      const double *restrict r2b = r2 + (ptrdiff_t) (rj - 1) * nhp;
+      const double *restrict ba = b + (ptrdiff_t) (ri - 1) * nhp;
+      const double *restrict bb = b + (ptrdiff_t) (rj - 1) * nhp;
+      if (!fill)
+        {
+          const long long nbl = nb;
+          for (int k0 = 0; k0 < nhp; k0 += HB_BLOCK)
+            {
+              SIMD_LOOP
+              for (int t = 0; t < HB_BLOCK; t++)
+                {
+                  const long long bonded
+                    = ((ba[k0 + t] != 0.0) | (bb[k0 + t] != 0.0)) & nbl;
+                  const long long within
+                    = (rab2 + r2a[k0 + t] + r2b[k0 + t]) < thr2;
+                  acc2[t] += bonded;
+                  acc1[t] += within & (bonded ^ 1);
+                }
+            }
+          continue;
+        }
+      int cnt1 = 0, cnt2 = 0;
+      for (int k0 = 0; k0 < nhp; k0 += HB_BLOCK)
+        {
+          SIMD_LOOP_SUM2 (cnt1, cnt2)
+          for (int k = k0; k < k0 + HB_BLOCK; k++)
+            {
+              const int bonded = ((ba[k] != 0.0) | (bb[k] != 0.0)) & nb;
+              const int within = (rab2 + r2a[k] + r2b[k]) < thr2;
+              cnt2 += bonded;
+              cnt1 += within & (bonded ^ 1);
+            }
+        }
+      /* Most pairs have no entry, so the hydrogens are gone through one by
+         one only for the others.  (Writing what an entry would be for every
+         hydrogen and moving on only if it counts, without a branch, was
+         tried: slower, by a tenth for cyclosporin and by 40% for
+         decaalanine.)  */
+      if (cnt1 | cnt2)
+        for (int k = 0; k < nh; k++)
+          {
+            if (ba[k] != 0.0 && nb)
+              {
+                int *e = l2 + 3 * (ptrdiff_t) tot2++;
+                e[0] = i, e[1] = j, e[2] = h[k];
+              }
+            else if (bb[k] != 0.0 && nb)
+              {
+                int *e = l2 + 3 * (ptrdiff_t) tot2++;
+                e[0] = j, e[1] = i, e[2] = h[k];
+              }
+            else if ((rab2 + r2a[k] + r2b[k]) < thr2)
+              {
+                int *e = l1 + 3 * (ptrdiff_t) tot1++;
+                e[0] = i, e[1] = j, e[2] = h[k];
+              }
+          }
+    }
+  if (!fill)
+    for (int t = 0; t < HB_BLOCK; t++)
+      tot1 += (int) acc1[t], tot2 += (int) acc2[t];
+  *n1 = tot1;
+  *n2 = tot2;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Non-bonded repulsion of atom i with the partners j = 0..m-1 as they are
    stored (none is left out): t16 = rab**1.5, t8 = t16*alp,
    t26 = exp(-t8)*repz(i)*repz(j)*repscal, energy e = t26/rab and
@@ -1194,6 +1348,12 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   (int m, double xi, double yi, double zi, cdp x, cdp y, cdp z, double thr,   \
    double thr2, dp r, int *restrict nle)
 #define A_DIST (m, xi, yi, zi, x, y, z, thr, thr2, r, nle)
+#define P_HBP                                                                 \
+  (int nab, cip ab, int nh, cip h, cdp xyz, cip bpair, double thr1,           \
+   double thr2, int *restrict row, dp r2, dp b, int fill, int *restrict l1,   \
+   int *restrict l2, int *restrict n1, int *restrict n2)
+#define A_HBP                                                                 \
+  (nab, ab, nh, h, xyz, bpair, thr1, thr2, row, r2, b, fill, l1, l2, n1, n2)
 #define P_REPD                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
    cdp xj, cdp yj, cdp zj, cdp rab, cdp alp, cdp zj_rep, cip bp, double thr,  \
@@ -1267,10 +1427,12 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   ATTR static void batm##SFX P_BATM { batm_body A_BATM; }                     \
   ATTR static void bend##SFX P_BEND { bend_body A_BEND; }                     \
   ATTR static void tors##SFX P_TORS { tors_body A_TORS; }                     \
+  ATTR static void hb_pairs##SFX P_HBP { hb_pairs_body A_HBP; }               \
   static const struct kernels kernels##SFX                                    \
     = { dist_row##SFX, rep_dense##SFX,   rep_list##SFX, es_row##SFX,          \
         eeq_row##SFX,  d3_row##SFX,      d3_dense##SFX, c6_row##SFX,          \
-        cn_grad_row##SFX, batm##SFX,     bend##SFX,     tors##SFX };
+        cn_grad_row##SFX, batm##SFX,     bend##SFX,     tors##SFX,            \
+        hb_pairs##SFX };
 
 struct kernels
 {
@@ -1286,6 +1448,7 @@ struct kernels
   void (*batm) P_BATM;
   void (*bend) P_BEND;
   void (*tors) P_TORS;
+  void (*hb_pairs) P_HBP;
 };
 
 K_VERSION (_base, )
@@ -1343,6 +1506,45 @@ int
 gfnff_k_dist_row P_DIST
 {
   return K->dist_row A_DIST;
+}
+
+/* The two lists of hydrogen bonds of n atoms (see hb_pairs_body): their
+   numbers of entries, and with fill != 0 the entries.  The work arrays are
+   taken from the stack if they are small.  */
+
+void
+gfnff_k_hb_lists (int n, int nab, cip ab, int nh, cip h, cdp xyz, cip bpair,
+                  double thr1, double thr2, int fill, int *restrict l1,
+                  int *restrict l2, int *restrict n1, int *restrict n2)
+{
+  enum { NROW = 512, NWORK = 2048 };
+  int rowbuf[NROW];
+  double workbuf[2 * NWORK];
+  *n1 = 0;
+  *n2 = 0;
+  if (nab <= 0 || nh <= 0 || n <= 0)
+    return;
+  int *row = n <= NROW ? rowbuf : malloc ((size_t) n * sizeof (int));
+  if (!row)
+    abort ();
+  memset (row, 0, (size_t) n * sizeof (int));
+  /* a row for every atom of the pairs; negative: not filled yet */
+  int nrow = 0;
+  for (int p = 0; p < 2 * nab; p++)
+    if (row[ab[p] - 1] == 0)
+      row[ab[p] - 1] = -(++nrow);
+  /* rows of nh numbers, rounded up to whole blocks (see hb_rows) */
+  const size_t len
+    = (size_t) nrow * (((size_t) nh + HB_BLOCK - 1) / HB_BLOCK * HB_BLOCK);
+  double *work = len <= NWORK ? workbuf : malloc (2 * len * sizeof (double));
+  if (!work)
+    abort ();
+  K->hb_pairs (nab, ab, nh, h, xyz, bpair, thr1, thr2, row, work, work + len,
+               fill, l1, l2, n1, n2);
+  if (work != workbuf)
+    free (work);
+  if (row != rowbuf)
+    free (row);
 }
 
 void

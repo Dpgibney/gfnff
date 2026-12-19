@@ -25,6 +25,7 @@ module gfnff_ini2
 
   use gfnff_data_types,only:TGFFData,TGFFNeighbourList,TGFFTopology
   use gfnff_helpers, only: lin,bangl
+  use gfnff_vecmath,only:gfnff_k_hb_lists
   implicit none
   private
 
@@ -708,11 +709,8 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) xyz(3,n)
     real(wp),intent(in) :: hbthr1,hbthr2
 
-    integer i,j,k,nh,ia,ix,ij,inh,jnh
+    integer i,j,ix
     real(wp) rab,rmsd
-    !> squared distances from the coordinates, as in gfnff_hbset0 (see there)
-    real(wp) dx,dy,dz,rih,rjh
-    logical ijnonbond
 
     rmsd = sqrt(sum((xyz-nlist%hbrefgeo)**2))/dble(n)
 
@@ -724,50 +722,9 @@ contains  !> MODULE PROCEDURES START HERE
     !> then used as indices (writes in front of the gradient array).
     if (.not.(rmsd .ge. 1.d-6.and.rmsd .le. 0.3d0)) then
 
-      nlist%nhb1 = 0
-      nlist%nhb2 = 0
-      do ix = 1,topo%nathbAB
-        i = topo%hbatABl(1,ix)
-        j = topo%hbatABl(2,ix)
-        ij = j+i*(i-1)/2
-        dx = xyz(1,i)-xyz(1,j)
-        dy = xyz(2,i)-xyz(2,j)
-        dz = xyz(3,i)-xyz(3,j)
-        rab = ((dx*dx)+(dy*dy))+(dz*dz)
-        if (rab .gt. hbthr1) cycle
-        ijnonbond = bpair(ij) .ne. 1
-        do k = 1,topo%nathbH
-          nh = topo%hbatHl(k)
-          inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
-          jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
-          if (bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
-            nlist%nhb2 = nlist%nhb2+1
-            nlist%hblist2(1,nlist%nhb2) = i
-            nlist%hblist2(2,nlist%nhb2) = j
-            nlist%hblist2(3,nlist%nhb2) = nh
-          elseif (bpair(jnh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
-            nlist%nhb2 = nlist%nhb2+1
-            nlist%hblist2(1,nlist%nhb2) = j
-            nlist%hblist2(2,nlist%nhb2) = i
-            nlist%hblist2(3,nlist%nhb2) = nh
-          else
-            dx = xyz(1,i)-xyz(1,nh)
-            dy = xyz(2,i)-xyz(2,nh)
-            dz = xyz(3,i)-xyz(3,nh)
-            rih = ((dx*dx)+(dy*dy))+(dz*dz)
-            dx = xyz(1,j)-xyz(1,nh)
-            dy = xyz(2,j)-xyz(2,nh)
-            dz = xyz(3,j)-xyz(3,nh)
-            rjh = ((dx*dx)+(dy*dy))+(dz*dz)
-            if (rab+rih+rjh .lt. hbthr2) then
-              nlist%nhb1 = nlist%nhb1+1
-              nlist%hblist1(1,nlist%nhb1) = i
-              nlist%hblist1(2,nlist%nhb1) = j
-              nlist%hblist1(3,nlist%nhb1) = nh
-            end if
-          end if
-        end do
-      end do
+      !> the entries (A,B,H) of the two lists, as gfnff_hbset0 counts them (see there)
+      call gfnff_k_hb_lists(n,topo%nathbAB,topo%hbatABl,topo%nathbH,topo%hbatHl,xyz,bpair, &
+         &                  hbthr1,hbthr2,1,nlist%hblist1,nlist%hblist2,nlist%nhb1,nlist%nhb2)
 
       nlist%nxb = 0
       do ix = 1,topo%natxbAB
@@ -1093,47 +1050,19 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) xyz(3,n)
     real(wp),intent(in) :: hbthr1,hbthr2
 
-    integer i,j,k,nh,ia,ix,ij,inh,jnh
-    logical ijnonbond
+    integer i,j,ix
     real(wp) rab
-    !> The squared distances are formed from the coordinates, with the products in
-    !> parentheses: the same numbers as in gfnff_hbset and everywhere else in an
-    !> energy call (see srab in gfnff_eg).
-    real(wp) dx,dy,dz,rih,rjh
+    integer :: idum1(1),idum2(1)   !> in place of the lists, which are not written here
 
-    nhb1 = 0
-    nhb2 = 0
-    do ix = 1,topo%nathbAB
-      i = topo%hbatABl(1,ix)
-      j = topo%hbatABl(2,ix)
-      ij = j+i*(i-1)/2
-      dx = xyz(1,i)-xyz(1,j)
-      dy = xyz(2,i)-xyz(2,j)
-      dz = xyz(3,i)-xyz(3,j)
-      rab = ((dx*dx)+(dy*dy))+(dz*dz)
-      if (rab .gt. hbthr1) cycle
-      ijnonbond = bpair(ij) .ne. 1
-      do k = 1,topo%nathbH
-        nh = topo%hbatHl(k)
-        inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
-        jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
-        if (bpair(inh) .eq. 1.and.ijnonbond) then
-          nhb2 = nhb2+1
-        elseif (bpair(jnh) .eq. 1.and.ijnonbond) then
-          nhb2 = nhb2+1
-        else
-          dx = xyz(1,i)-xyz(1,nh)
-          dy = xyz(2,i)-xyz(2,nh)
-          dz = xyz(3,i)-xyz(3,nh)
-          rih = ((dx*dx)+(dy*dy))+(dz*dz)
-          dx = xyz(1,j)-xyz(1,nh)
-          dy = xyz(2,j)-xyz(2,nh)
-          dz = xyz(3,j)-xyz(3,nh)
-          rjh = ((dx*dx)+(dy*dy))+(dz*dz)
-          if (rab+rih+rjh .lt. hbthr2) nhb1 = nhb1+1
-        end if
-      end do
-    end do
+    !> For every pair A,B of topo%hbatABl with a squared distance <= hbthr1 and every
+    !> hydrogen H of topo%hbatHl: if H is bonded to A or to B and A and B are not
+    !> bonded to each other, the three atoms count for nhb2; else they count for nhb1
+    !> if the three squared distances, (AB+AH)+BH, are below hbthr2. The loops are in
+    !> gfnff_kernels.c (hb_pairs_body); the squared distances are formed there from
+    !> the coordinates and are the same numbers as everywhere else in an energy call
+    !> (see srab in gfnff_eg).
+    call gfnff_k_hb_lists(n,topo%nathbAB,topo%hbatABl,topo%nathbH,topo%hbatHl,xyz,bpair, &
+       &                  hbthr1,hbthr2,0,idum1,idum2,nhb1,nhb2)
 
     nxb = 0
     do ix = 1,topo%natxbAB
