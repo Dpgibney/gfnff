@@ -51,11 +51,18 @@
 void gfnff_vexp (int n, double *x);
 int gfnff_vexp_kind (void);
 
+/* exp() of the C library, called through a pointer that is read at every
+   call.  A direct call is not safe here: in a program that is optimized at
+   link time together with Fortran code, the compiler knows the vector
+   functions of the C library (libmvec) for exp() from the Fortran side and
+   puts them in place of calls in a loop, and those are rounded differently.  */
+static double (*volatile libm_exp) (double) = exp;
+
 static void
 vexp_scalar (int n, double *x)
 {
   for (int i = 0; i < n; i++)
-    x[i] = exp (x[i]);
+    x[i] = libm_exp (x[i]);
 }
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__INTEL_COMPILER)
@@ -228,7 +235,7 @@ vexp4_special (__m256d x, __m256d y, __m256d tmp, __m256i sbits, int bad)
       _mm256_storeu_pd (ys4, y);
       for (int j = 0; j < 4; j++)
 	if (rest & (1 << j))
-	  ys4[j] = exp (xs[j]);
+	  ys4[j] = libm_exp (xs[j]);
       y = _mm256_loadu_pd (ys4);
     }
   return y;
@@ -298,10 +305,7 @@ vexp_selftest (void)
 	}
       vexp_avx2 (NB, a);
       for (int i = 0; i < NB; i++)
-	{
-	  volatile double arg = b[i];
-	  b[i] = exp (arg);
-	}
+	b[i] = libm_exp (b[i]);
       if (memcmp (a, b, sizeof a) != 0)
 	return 0;
     }

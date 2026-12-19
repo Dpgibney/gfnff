@@ -72,6 +72,13 @@
 void gfnff_verf (int n, double *x);
 int gfnff_verf_kind (void);
 
+/* erf() of the C library, called through a pointer that is read at every
+   call.  A direct call is not safe here: in a program that is optimized at
+   link time together with Fortran code, the compiler knows the vector
+   functions of the C library (libmvec) for erf() from the Fortran side and
+   puts them in place of calls in a loop, and those are rounded differently.  */
+static double (*volatile libm_erf) (double) = erf;
+
 /* One after the other. erf(x) is +-1 in double precision from |x| = 5.93 on
    (1-erf(|x|) is less than half a unit in the last place of 1): no call
    from 6 on, which is where most pairs of a large molecule are. */
@@ -79,7 +86,7 @@ static void
 verf_scalar (int n, double *x)
 {
   for (int i = 0; i < n; i++)
-    x[i] = fabs (x[i]) >= 6.0 ? copysign (1.0, x[i]) : erf (x[i]);
+    x[i] = fabs (x[i]) >= 6.0 ? copysign (1.0, x[i]) : libm_erf (x[i]);
 }
 
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -660,7 +667,7 @@ verf_avx2 (int n, double *x)
 	      _mm256_storeu_pd (vs, v);
 	      for (int l = 0; l < 4; l++)
 		if (bad & (1 << l))
-		  buf[j + l] = erf (vs[l]);
+		  buf[j + l] = libm_erf (vs[l]);
 	    }
 	}
       for (int j = 0; j < k; j++)
@@ -700,10 +707,7 @@ verf_selftest (void)
 	}
       verf_avx2 (NB, a);
       for (int i = 0; i < NB; i++)
-	{
-	  volatile double arg = b[i];
-	  b[i] = erf (arg);
-	}
+	b[i] = libm_erf (b[i]);
       if (memcmp (a, b, sizeof a) != 0)
 	return 0;
     }

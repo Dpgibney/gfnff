@@ -60,11 +60,18 @@
 void gfnff_vpow (int n, double *x, double y);
 int gfnff_vpow_kind (void);
 
+/* pow() of the C library, called through a pointer that is read at every
+   call.  A direct call is not safe here: in a program that is optimized at
+   link time together with Fortran code, the compiler knows the vector
+   functions of the C library (libmvec) for pow() from the Fortran side and
+   puts them in place of calls in a loop, and those are rounded differently.  */
+static double (*volatile libm_pow) (double, double) = pow;
+
 static void
 vpow_scalar (int n, double *x, double y)
 {
   for (int i = 0; i < n; i++)
-    x[i] = pow (x[i], y);
+    x[i] = libm_pow (x[i], y);
 }
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)            \
@@ -346,7 +353,7 @@ vpow_body (int n, double *restrict x, double y)
       if (__builtin_expect (any != 0, 0))
 	for (int i = 0; i < m; i++)
 	  if (left[i])
-	    xb[i] = pow (xb[i], y);
+	    xb[i] = libm_pow (xb[i], y);
     }
 }
 
@@ -399,10 +406,7 @@ vpow_selftest (void (*vpow) (int, double *, double))
 	}
       vpow (NB, a, y);
       for (int i = 0; i < NB; i++)
-	{
-	  volatile double arg = b[i], ex = y;
-	  b[i] = pow (arg, ex);
-	}
+	b[i] = libm_pow (b[i], y);
       if (memcmp (a, b, sizeof a) != 0)
 	return 0;
     }
