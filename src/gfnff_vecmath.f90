@@ -24,7 +24,7 @@ module gfnff_vecmath
   public :: gfnff_vexp,gfnff_vexp_kind
   public :: gfnff_verf,gfnff_verf_kind
   public :: gfnff_kernel_level
-  public :: gfnff_k_dist_row,gfnff_k_count_le,gfnff_k_rep_dense,gfnff_k_rep_list
+  public :: gfnff_k_dist_row,gfnff_k_rep_dense,gfnff_k_rep_list
   public :: gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_d3_row,gfnff_k_d3_dense
   public :: gfnff_k_c6_row,gfnff_k_cn_grad_row,gfnff_k_batm
   public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
@@ -67,37 +67,30 @@ module gfnff_vecmath
       integer(c_int) :: level
     end function gfnff_kernel_level
 
-    !> r2(j) = (xi-x(j))**2+(yi-y(j))**2+(zi-z(j))**2 and r(j) = sqrt(r2(j)) for
-    !> j = 1..m; the result is the number of j with r2(j) < thr.
-    function gfnff_k_dist_row(m,xi,yi,zi,x,y,z,thr,r2,r) bind(C,name="gfnff_k_dist_row") result(nin)
+    !> r(j) = sqrt(r2) with r2 = (xi-x(j))**2+(yi-y(j))**2+(zi-z(j))**2 for j = 1..m.
+    !> The result is the number of j with r2 < thr, nle the number of j with
+    !> r2 <= thr2. (r2 is not stored: see sqdist in gfnff_kernels.c.)
+    function gfnff_k_dist_row(m,xi,yi,zi,x,y,z,thr,thr2,r,nle) bind(C,name="gfnff_k_dist_row") result(nin)
       import :: c_int,c_double
       integer(c_int),value :: m
-      real(c_double),value :: xi,yi,zi,thr
+      real(c_double),value :: xi,yi,zi,thr,thr2
       real(c_double),intent(in) :: x(*),y(*),z(*)
-      real(c_double),intent(inout) :: r2(*),r(*)
+      real(c_double),intent(inout) :: r(*)
+      integer(c_int),intent(out) :: nle
       integer(c_int) :: nin
     end function gfnff_k_dist_row
-
-    !> Number of j = 1..m with r2(j) <= thr.
-    function gfnff_k_count_le(m,r2,thr) bind(C,name="gfnff_k_count_le") result(nin)
-      import :: c_int,c_double
-      integer(c_int),value :: m
-      real(c_double),intent(in) :: r2(*)
-      real(c_double),value :: thr
-      integer(c_int) :: nin
-    end function gfnff_k_count_le
 
     !> Non-bonded repulsion of atom i with its partners j = 1..m as they are stored:
     !> energies e and r3 = dE/dr_i per partner (zero for the partners beyond the
     !> cutoff or bonded to i), r3 added to gsx, gsy, gsz of the partners. The
     !> energies are added to erep and gacc = -sum(r3) is returned (the gradient of
     !> atom i), both in the order of the partners.
-    subroutine gfnff_k_rep_dense(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,r2,rab,alp,zj_rep,bp,thr, &
+    subroutine gfnff_k_rep_dense(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,rab,alp,zj_rep,bp,thr, &
        &                         ex,e,r3x,r3y,r3z,gsx,gsy,gsz,erep,gacc) bind(C,name="gfnff_k_rep_dense")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),value :: xi,yi,zi,zi_rep,repscal,thr
-      real(c_double),intent(in) :: xj(*),yj(*),zj(*),r2(*),rab(*),alp(*),zj_rep(*)
+      real(c_double),intent(in) :: xj(*),yj(*),zj(*),rab(*),alp(*),zj_rep(*)
       integer(c_int),intent(in) :: bp(*)
       real(c_double),intent(inout) :: ex(*),e(*),r3x(*),r3y(*),r3z(*),gsx(*),gsy(*),gsz(*)
       real(c_double),intent(inout) :: erep
@@ -116,12 +109,12 @@ module gfnff_vecmath
 
     !> EEQ pair terms of atom i with j = 1..m: r3 per partner, subtracted from gsx,
     !> gsy, gsz of the partners. gam(j) = gammij, ef(j) = erf(gammij*rab).
-    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,gam,ef,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc) &
+    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,rab,gam,ef,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc) &
        &       bind(C,name="gfnff_k_es_row")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),value :: xi,yi,zi,qi
-      real(c_double),intent(in) :: xj(*),yj(*),zj(*),qj(*),r2(*),rab(*),gam(*),ef(*)
+      real(c_double),intent(in) :: xj(*),yj(*),zj(*),qj(*),rab(*),gam(*),ef(*)
       real(c_double),intent(inout) :: ex(*),r3x(*),r3y(*),r3z(*),gsx(*),gsy(*),gsz(*)
       real(c_double),intent(out) :: gacc(3)
     end subroutine gfnff_k_es_row
@@ -181,11 +174,12 @@ module gfnff_vecmath
 
     !> Bonded three-body terms of n triples: energies and gradients of the three
     !> atoms from distances, strengths and distance vectors, one column of length
-    !> ld per quantity (bin: 16 columns, bout: 11; see gfnff_kernels.c).
+    !> ld per quantity (bin: 16 columns, bout: 11; see gfnff_kernels.c). The first
+    !> three columns of bin, the squared distances, are filled in by the kernel.
     subroutine gfnff_k_batm(n,ld,bin,bout) bind(C,name="gfnff_k_batm")
       import :: c_int,c_double
       integer(c_int),value :: n,ld
-      real(c_double),intent(in) :: bin(ld,*)
+      real(c_double),intent(inout) :: bin(ld,*)
       real(c_double),intent(inout) :: bout(ld,*)
     end subroutine gfnff_k_batm
 

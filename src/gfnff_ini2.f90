@@ -697,7 +697,7 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_hbset(n,at,xyz,sqrab,topo,bpair,nlist,hbthr1,hbthr2)
+  subroutine gfnff_hbset(n,at,xyz,topo,bpair,nlist,hbthr1,hbthr2)
     use gfnff_param
     implicit none
     type(TGFFTopology),intent(in) :: topo
@@ -705,12 +705,13 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFNeighbourList),intent(inout) :: nlist
     integer n
     integer at(n)
-    real(wp) sqrab(n*(n+1)/2)
     real(wp) xyz(3,n)
     real(wp),intent(in) :: hbthr1,hbthr2
 
     integer i,j,k,nh,ia,ix,ij,inh,jnh
     real(wp) rab,rmsd
+    !> squared distances from the coordinates, as in gfnff_hbset0 (see there)
+    real(wp) dx,dy,dz,rih,rjh
     logical ijnonbond
 
     rmsd = sqrt(sum((xyz-nlist%hbrefgeo)**2))/dble(n)
@@ -729,7 +730,10 @@ contains  !> MODULE PROCEDURES START HERE
         i = topo%hbatABl(1,ix)
         j = topo%hbatABl(2,ix)
         ij = j+i*(i-1)/2
-        rab = sqrab(ij)
+        dx = xyz(1,i)-xyz(1,j)
+        dy = xyz(2,i)-xyz(2,j)
+        dz = xyz(3,i)-xyz(3,j)
+        rab = ((dx*dx)+(dy*dy))+(dz*dz)
         if (rab .gt. hbthr1) cycle
         ijnonbond = bpair(ij) .ne. 1
         do k = 1,topo%nathbH
@@ -746,11 +750,21 @@ contains  !> MODULE PROCEDURES START HERE
             nlist%hblist2(1,nlist%nhb2) = j
             nlist%hblist2(2,nlist%nhb2) = i
             nlist%hblist2(3,nlist%nhb2) = nh
-          elseif (rab+sqrab(inh)+sqrab(jnh) .lt. hbthr2) then
-            nlist%nhb1 = nlist%nhb1+1
-            nlist%hblist1(1,nlist%nhb1) = i
-            nlist%hblist1(2,nlist%nhb1) = j
-            nlist%hblist1(3,nlist%nhb1) = nh
+          else
+            dx = xyz(1,i)-xyz(1,nh)
+            dy = xyz(2,i)-xyz(2,nh)
+            dz = xyz(3,i)-xyz(3,nh)
+            rih = ((dx*dx)+(dy*dy))+(dz*dz)
+            dx = xyz(1,j)-xyz(1,nh)
+            dy = xyz(2,j)-xyz(2,nh)
+            dz = xyz(3,j)-xyz(3,nh)
+            rjh = ((dx*dx)+(dy*dy))+(dz*dz)
+            if (rab+rih+rjh .lt. hbthr2) then
+              nlist%nhb1 = nlist%nhb1+1
+              nlist%hblist1(1,nlist%nhb1) = i
+              nlist%hblist1(2,nlist%nhb1) = j
+              nlist%hblist1(3,nlist%nhb1) = nh
+            end if
           end if
         end do
       end do
@@ -759,8 +773,7 @@ contains  !> MODULE PROCEDURES START HERE
       do ix = 1,topo%natxbAB
         i = topo%xbatABl(1,ix)
         j = topo%xbatABl(2,ix)
-        ij = j+i*(i-1)/2
-        rab = sqrab(ij)
+        rab = xb_cutoff_dist(n,xyz,i,j)
         if (rab .gt. hbthr2) cycle
         nlist%nxb = nlist%nxb+1
         nlist%hblist3(1,nlist%nxb) = i
@@ -1067,7 +1080,7 @@ contains  !> MODULE PROCEDURES START HERE
   end subroutine bond_hb_AHB_set0
 !========================================================================================!
 
-  subroutine gfnff_hbset0(n,at,xyz,sqrab,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
+  subroutine gfnff_hbset0(n,at,xyz,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
     use gfnff_param
     implicit none
     type(TGFFTopology),intent(in) :: topo
@@ -1077,13 +1090,16 @@ contains  !> MODULE PROCEDURES START HERE
     integer,intent(out) :: nxb
     integer n
     integer at(n)
-    real(wp) sqrab(n*(n+1)/2)
     real(wp) xyz(3,n)
     real(wp),intent(in) :: hbthr1,hbthr2
 
     integer i,j,k,nh,ia,ix,ij,inh,jnh
     logical ijnonbond
     real(wp) rab
+    !> The squared distances are formed from the coordinates, with the products in
+    !> parentheses: the same numbers as in gfnff_hbset and everywhere else in an
+    !> energy call (see srab in gfnff_eg).
+    real(wp) dx,dy,dz,rih,rjh
 
     nhb1 = 0
     nhb2 = 0
@@ -1091,7 +1107,10 @@ contains  !> MODULE PROCEDURES START HERE
       i = topo%hbatABl(1,ix)
       j = topo%hbatABl(2,ix)
       ij = j+i*(i-1)/2
-      rab = sqrab(ij)
+      dx = xyz(1,i)-xyz(1,j)
+      dy = xyz(2,i)-xyz(2,j)
+      dz = xyz(3,i)-xyz(3,j)
+      rab = ((dx*dx)+(dy*dy))+(dz*dz)
       if (rab .gt. hbthr1) cycle
       ijnonbond = bpair(ij) .ne. 1
       do k = 1,topo%nathbH
@@ -1102,8 +1121,16 @@ contains  !> MODULE PROCEDURES START HERE
           nhb2 = nhb2+1
         elseif (bpair(jnh) .eq. 1.and.ijnonbond) then
           nhb2 = nhb2+1
-        elseif (rab+sqrab(inh)+sqrab(jnh) .lt. hbthr2) then
-          nhb1 = nhb1+1
+        else
+          dx = xyz(1,i)-xyz(1,nh)
+          dy = xyz(2,i)-xyz(2,nh)
+          dz = xyz(3,i)-xyz(3,nh)
+          rih = ((dx*dx)+(dy*dy))+(dz*dz)
+          dx = xyz(1,j)-xyz(1,nh)
+          dy = xyz(2,j)-xyz(2,nh)
+          dz = xyz(3,j)-xyz(3,nh)
+          rjh = ((dx*dx)+(dy*dy))+(dz*dz)
+          if (rab+rih+rjh .lt. hbthr2) nhb1 = nhb1+1
         end if
       end do
     end do
@@ -1112,13 +1139,46 @@ contains  !> MODULE PROCEDURES START HERE
     do ix = 1,topo%natxbAB
       i = topo%xbatABl(1,ix)
       j = topo%xbatABl(2,ix)
-      ij = j+i*(i-1)/2
-      rab = sqrab(ij)
+      rab = xb_cutoff_dist(n,xyz,i,j)
       if (rab .gt. hbthr2) cycle
       nxb = nxb+1
     end do
 
   end subroutine gfnff_hbset0
+!========================================================================================!
+  pure function xb_cutoff_dist(n,xyz,i,j) result(r2)
+!***********************************************************************
+!* The squared distance that decides whether the pair (i,j) of the list
+!* of halogen bonds (topo%xbatABl) is within the cutoff.
+!* It used to be read from the packed array of the squared distances
+!* of all pairs, at j+i*(i-1)/2. That is the place of the pair (i,j)
+!* only if j < i, and the list has both orders: for j > i it is the
+!* place of another pair (ir,jr) with ir > i, or of a diagonal element
+!* (zero, and the pair is always taken). The number is formed here from
+!* the coordinates, and for that same place, so that the lists are the
+!* ones they always were.
+!***********************************************************************
+    implicit none
+    integer,intent(in) :: n,i,j
+    real(wp),intent(in) :: xyz(3,n)
+    real(wp) :: r2,dx,dy,dz
+    integer :: ij,ir,jr
+    ij = j+i*(i-1)/2
+    !> row ir and column jr <= ir of element ij of the packed triangle
+    ir = i
+    do while (ir*(ir+1)/2 .lt. ij)
+      ir = ir+1
+    end do
+    jr = ij-ir*(ir-1)/2
+    if (ir .eq. jr) then
+      r2 = 0.0_wp
+    else
+      dx = xyz(1,ir)-xyz(1,jr)
+      dy = xyz(2,ir)-xyz(2,jr)
+      dz = xyz(3,ir)-xyz(3,jr)
+      r2 = ((dx*dx)+(dy*dy))+(dz*dz)
+    end if
+  end function xb_cutoff_dist
 !========================================================================================!
 
 !ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc

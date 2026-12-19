@@ -66,12 +66,15 @@ void gfnff_vpow (int n, double *x, double y);
 #ifdef _OPENMP
 #define SIMD_LOOP _Pragma ("omp simd")
 #define SIMD_LOOP_SUM(v) _Pragma (K_STR (omp simd reduction (+ : v)))
+#define SIMD_LOOP_SUM2(v, w) _Pragma (K_STR (omp simd reduction (+ : v, w)))
 #elif defined(__GNUC__) && !defined(__clang__)
 #define SIMD_LOOP _Pragma ("GCC ivdep")
 #define SIMD_LOOP_SUM(v) _Pragma ("GCC ivdep")
+#define SIMD_LOOP_SUM2(v, w) _Pragma ("GCC ivdep")
 #else
 #define SIMD_LOOP
 #define SIMD_LOOP_SUM(v)
+#define SIMD_LOOP_SUM2(v, w)
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
@@ -106,36 +109,39 @@ typedef const int *restrict cip;
 #define K_CHUNK 8
 
 /* ------------------------------------------------------------------------- */
-/* Distances of atom i (at xi, yi, zi) to its partners j = 0..m-1: r2[j] the
-   squared distance and r[j] the distance.  Returns the number of partners
-   with r2 < thr.  */
+/* The squared distance of two atoms from the differences of their
+   coordinates.  It is not kept for all pairs: that array was a seventh of
+   what an energy call writes, and the memory a call goes through is what
+   limits several of them running side by side.  Whoever needs the number
+   forms it again, and it is the same number every time and everywhere (here,
+   in gfnff_engrad.F90 and in gfnff_ini2.f90): the differences may have the
+   other sign, which changes no square, and then it is the same three products
+   and two sums in this order, without a fused multiply-add.  */
+
+ALWAYS_INLINE double
+sqdist (double dx, double dy, double dz)
+{
+  return dx * dx + dy * dy + dz * dz;
+}
+
+/* Distances r[j] of atom i (at xi, yi, zi) to its partners j = 0..m-1.
+   Returns the number of partners with a squared distance < thr, and in *nle
+   the number of those with one <= thr2.  */
 
 ALWAYS_INLINE int
 dist_row_body (int m, double xi, double yi, double zi, cdp x, cdp y, cdp z,
-               double thr, dp r2, dp r)
+               double thr, double thr2, dp r, int *restrict nle)
 {
-  int cnt = 0;
-  SIMD_LOOP_SUM (cnt)
+  int cnt = 0, cnt2 = 0;
+  SIMD_LOOP_SUM2 (cnt, cnt2)
   for (int j = 0; j < m; j++)
     {
-      double dx = xi - x[j], dy = yi - y[j], dz = zi - z[j];
-      double s = dx * dx + dy * dy + dz * dz;
-      r2[j] = s;
+      double s = sqdist (xi - x[j], yi - y[j], zi - z[j]);
       r[j] = sqrt (s);
       cnt += (s < thr);
+      cnt2 += (s <= thr2);
     }
-  return cnt;
-}
-
-/* Number of elements of r2 that are <= thr.  */
-
-ALWAYS_INLINE int
-count_le_body (int m, cdp r2, double thr)
-{
-  int cnt = 0;
-  SIMD_LOOP_SUM (cnt)
-  for (int j = 0; j < m; j++)
-    cnt += (r2[j] <= thr);
+  *nle = cnt2;
   return cnt;
 }
 
@@ -143,10 +149,12 @@ count_le_body (int m, cdp r2, double thr)
 /* Non-bonded repulsion of atom i with the partners j = 0..m-1 as they are
    stored (none is left out): t16 = rab**1.5, t8 = t16*alp,
    t26 = exp(-t8)*repz(i)*repz(j)*repscal, energy e = t26/rab and
-   r3 = (r_i-r_j)*t26*(1.5*t8+1)/t16**2.  A partner counts if r2 <= thr and
+   r3 = (r_i-r_j)*t26*(1.5*t8+1)/t16**2.  A partner counts if its squared
+   distance (sqdist) is <= thr and
    it is not bonded to i (bp != 1); for the others e and r3 are zero (their
    exponent is replaced by a harmless one).  r3 is added to the gradients of
-   the partners (gsx, gsy, gsz).  ex is a work array.  (Everything is computed
+   the partners (gsx, gsy, gsz).  ex is a work array; r3x holds the squared
+   distance of a partner until its r3 is stored there.  (Everything is computed
    for every partner and then selected, one condition after the other, with bp
    as a floating-point number: the form that becomes vector code with SSE2
    too.)  */
@@ -163,7 +171,7 @@ count_le_body (int m, cdp r2, double thr)
     double py = (yi - yj[k]) * t27;                                           \
     double pz = (zi - zj[k]) * t27;                                           \
     double bonded = (double) bp[k];                                           \
-    double in = (r2[k] <= thr) ? 1.0 : 0.0;                                   \
+    double in = (r3x[k] <= thr) ? 1.0 : 0.0;                                  \
     in = (bonded != 1.0) ? in : 0.0;                                          \
     ee = (in != 0.0) ? ee : 0.0;                                              \
     px = (in != 0.0) ? px : 0.0;                                              \
@@ -189,9 +197,9 @@ count_le_body (int m, cdp r2, double thr)
 
 ALWAYS_INLINE void
 rep_dense_body (int m, double xi, double yi, double zi, double zi_rep,
-                double repscal, cdp xj, cdp yj, cdp zj, cdp r2, cdp rab,
-                cdp alp, cdp zj_rep, cip bp, double thr, dp ex, dp e, dp r3x,
-                dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp erep, dp gacc)
+                double repscal, cdp xj, cdp yj, cdp zj, cdp rab, cdp alp,
+                cdp zj_rep, cip bp, double thr, dp ex, dp e, dp r3x, dp r3y,
+                dp r3z, dp gsx, dp gsy, dp gsz, dp erep, dp gacc)
 {
   SIMD_LOOP
   for (int k = 0; k < m; k++)
@@ -199,8 +207,10 @@ rep_dense_body (int m, double xi, double yi, double zi, double zi_rep,
       double t16 = rab[k] * sqrt_nn (rab[k]);
       double v = -(t16 * alp[k]);
       double bonded = (double) bp[k];
+      double r2 = sqdist (xi - xj[k], yi - yj[k], zi - zj[k]);
       e[k] = t16;
-      v = (r2[k] <= thr) ? v : -1.0;
+      r3x[k] = r2;
+      v = (r2 <= thr) ? v : -1.0;
       v = (bonded != 1.0) ? v : -1.0;
       ex[k] = v;
     }
@@ -262,7 +272,8 @@ rep_list_body (int m, double xi, double yi, double zi, double zi_rep,
 /* ------------------------------------------------------------------------- */
 /* EEQ pair terms of atom i (charge qi) with j = 0..m-1:
    dd = (2*gam*exp(-gam**2*r2)/(sqrtpi*r2) - erf/(rab*r2))*qi*qj and
-   r3 = (r_i-r_j)*dd, with ef[j] = erf(gam[j]*rab[j]).  r3 is
+   r3 = (r_i-r_j)*dd, with ef[j] = erf(gam[j]*rab[j]) and r2 the squared
+   distance (sqdist; r3x holds it until r3 is stored there).  r3 is
    subtracted from the gradients of the partners.  The exponent is limited to
    -100: from gam**2*r2 = 42.25 on the first term of dd is less than half a
    unit in the last place of the second, so dd is the same for any smaller
@@ -274,8 +285,9 @@ static const double k_sqrtpi = 1.77245385091;
 #define ES_PAIR(j)                                                            \
   {                                                                           \
     double g = gam[j], erfv = ef[j];                                          \
-    double dd = ((((2.0 * g) * ex[j]) / (k_sqrtpi * r2[j])                    \
-                  - erfv / (rab[j] * r2[j]))                                  \
+    double r2 = r3x[j];                                                       \
+    double dd = ((((2.0 * g) * ex[j]) / (k_sqrtpi * r2)                       \
+                  - erfv / (rab[j] * r2))                                     \
                  * qi)                                                        \
                 * qj[j];                                                      \
     double px = (xi - xj[j]) * dd;                                            \
@@ -291,14 +303,16 @@ static const double k_sqrtpi = 1.77245385091;
 
 ALWAYS_INLINE void
 es_row_body (int m, double xi, double yi, double zi, double qi, cdp xj,
-             cdp yj, cdp zj, cdp qj, cdp r2, cdp rab, cdp gam, cdp ef, dp ex,
-             dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp gacc)
+             cdp yj, cdp zj, cdp qj, cdp rab, cdp gam, cdp ef, dp ex, dp r3x,
+             dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp gacc)
 {
   SIMD_LOOP
   for (int j = 0; j < m; j++)
     {
       double g = gam[j];
-      double v = -((g * g) * r2[j]);
+      double r2 = sqdist (xi - xj[j], yi - yj[j], zi - zj[j]);
+      double v = -((g * g) * r2);
+      r3x[j] = r2;
       ex[j] = v > -100.0 ? v : -100.0;
     }
   gfnff_vexp (m, ex);
@@ -544,10 +558,10 @@ cn_grad_row_body (int m, double xi, double yi, double zi, cdp xj, cdp yj,
    - (5.0 * (((b) - (c)) * ((b) - (c)))) * ((b) + (c)))
 
 ALWAYS_INLINE void
-batm_body (int n, int ld, cdp in, dp out)
+batm_body (int n, int ld, dp in, dp out)
 {
   const ptrdiff_t l = ld;
-  cdp r2ij = in, r2jk = in + l, r2ik = in + 2 * l;
+  dp r2ij = in, r2jk = in + l, r2ik = in + 2 * l;
   cdp sij = in + 3 * l, sjk = in + 4 * l, sik = in + 5 * l, c9 = in + 6 * l;
   cdp ijx = in + 7 * l, ijy = in + 8 * l, ijz = in + 9 * l;
   cdp ikx = in + 10 * l, iky = in + 11 * l, ikz = in + 12 * l;
@@ -558,6 +572,14 @@ batm_body (int n, int ld, cdp in, dp out)
   dp g3x = out + 7 * l, g3y = out + 8 * l, g3z = out + 9 * l;
   dp rav3 = out + 10 * l;
 
+  /* the squared distances, from the distance vectors (sqdist) */
+  SIMD_LOOP
+  for (int t = 0; t < n; t++)
+    {
+      r2ij[t] = sqdist (ijx[t], ijy[t], ijz[t]);
+      r2jk[t] = sqdist (jkx[t], jky[t], jkz[t]);
+      r2ik[t] = sqdist (ikx[t], iky[t], ikz[t]);
+    }
   SIMD_LOOP
   for (int t = 0; t < n; t++)
     rav3[t] = (r2ij[t] * r2jk[t]) * r2ik[t];
@@ -1170,18 +1192,16 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
 
 #define P_DIST                                                                \
   (int m, double xi, double yi, double zi, cdp x, cdp y, cdp z, double thr,   \
-   dp r2, dp r)
-#define A_DIST (m, xi, yi, zi, x, y, z, thr, r2, r)
-#define P_COUNT (int m, cdp r2, double thr)
-#define A_COUNT (m, r2, thr)
+   double thr2, dp r, int *restrict nle)
+#define A_DIST (m, xi, yi, zi, x, y, z, thr, thr2, r, nle)
 #define P_REPD                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
-   cdp xj, cdp yj, cdp zj, cdp r2, cdp rab, cdp alp, cdp zj_rep, cip bp,      \
-   double thr, dp ex, dp e, dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz,   \
-   dp erep, dp gacc)
+   cdp xj, cdp yj, cdp zj, cdp rab, cdp alp, cdp zj_rep, cip bp, double thr,  \
+   dp ex, dp e, dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp erep,      \
+   dp gacc)
 #define A_REPD                                                                \
-  (m, xi, yi, zi, zi_rep, repscal, xj, yj, zj, r2, rab, alp, zj_rep, bp, thr, \
-   ex, e, r3x, r3y, r3z, gsx, gsy, gsz, erep, gacc)
+  (m, xi, yi, zi, zi_rep, repscal, xj, yj, zj, rab, alp, zj_rep, bp, thr, ex, \
+   e, r3x, r3y, r3z, gsx, gsy, gsz, erep, gacc)
 #define P_REPL                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
    cdp xj, cdp yj, cdp zj, cdp rab, cdp alp, cdp zj_rep, dp ex, dp e, dp r3x, \
@@ -1191,11 +1211,11 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
    r3y, r3z)
 #define P_ES                                                                  \
   (int m, double xi, double yi, double zi, double qi, cdp xj, cdp yj, cdp zj, \
-   cdp qj, cdp r2, cdp rab, cdp gam, cdp ef, dp ex, dp r3x, dp r3y, dp r3z,   \
-   dp gsx, dp gsy, dp gsz, dp gacc)
+   cdp qj, cdp rab, cdp gam, cdp ef, dp ex, dp r3x, dp r3y, dp r3z, dp gsx,   \
+   dp gsy, dp gsz, dp gacc)
 #define A_ES                                                                  \
-  (m, xi, yi, zi, qi, xj, yj, zj, qj, r2, rab, gam, ef, ex, r3x, r3y, r3z,    \
-   gsx, gsy, gsz, gacc)
+  (m, xi, yi, zi, qi, xj, yj, zj, qj, rab, gam, ef, ex, r3x, r3y, r3z, gsx,   \
+   gsy, gsz, gacc)
 #define P_EEQ (int m, cdp gam, cdp r, dp ef, dp acol)
 #define A_EEQ (m, gam, r, ef, acol)
 #define P_D3                                                                  \
@@ -1217,7 +1237,7 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   (int m, int nr, cdp gw, cdp dgw, cdp u, cdp ud, int ld, dp c6, dp dci,      \
    dp dcj)
 #define A_C6 (m, nr, gw, dgw, u, ud, ld, c6, dci, dcj)
-#define P_BATM (int n, int ld, cdp in, dp out)
+#define P_BATM (int n, int ld, dp in, dp out)
 #define A_BATM (n, ld, in, out)
 #define P_BEND                                                                \
   (int n, cip alist, cdp vangl, cdp xyz, cdp rcov, double atcut, double pi,   \
@@ -1236,7 +1256,6 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
    instruction set */
 #define K_VERSION(SFX, ATTR)                                                  \
   ATTR static int dist_row##SFX P_DIST { return dist_row_body A_DIST; }       \
-  ATTR static int count_le##SFX P_COUNT { return count_le_body A_COUNT; }     \
   ATTR static void rep_dense##SFX P_REPD { rep_dense_body A_REPD; }           \
   ATTR static void rep_list##SFX P_REPL { rep_list_body A_REPL; }             \
   ATTR static void es_row##SFX P_ES { es_row_body A_ES; }                     \
@@ -1249,15 +1268,13 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   ATTR static void bend##SFX P_BEND { bend_body A_BEND; }                     \
   ATTR static void tors##SFX P_TORS { tors_body A_TORS; }                     \
   static const struct kernels kernels##SFX                                    \
-    = { dist_row##SFX, count_le##SFX,    rep_dense##SFX, rep_list##SFX,       \
-        es_row##SFX,   eeq_row##SFX,     d3_row##SFX,    d3_dense##SFX,       \
-        c6_row##SFX,   cn_grad_row##SFX, batm##SFX,      bend##SFX,           \
-        tors##SFX };
+    = { dist_row##SFX, rep_dense##SFX,   rep_list##SFX, es_row##SFX,          \
+        eeq_row##SFX,  d3_row##SFX,      d3_dense##SFX, c6_row##SFX,          \
+        cn_grad_row##SFX, batm##SFX,     bend##SFX,     tors##SFX };
 
 struct kernels
 {
   int (*dist_row) P_DIST;
-  int (*count_le) P_COUNT;
   void (*rep_dense) P_REPD;
   void (*rep_list) P_REPL;
   void (*es_row) P_ES;
@@ -1326,12 +1343,6 @@ int
 gfnff_k_dist_row P_DIST
 {
   return K->dist_row A_DIST;
-}
-
-int
-gfnff_k_count_le P_COUNT
-{
-  return K->count_le A_COUNT;
 }
 
 void

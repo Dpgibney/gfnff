@@ -28,7 +28,7 @@ module gfnff_engrad_module
   use gfnff_param,only:sqrtZr4r2
   use gfnff_helpers
   use gfnff_math_wrapper
-  use gfnff_vecmath,only:gfnff_k_dist_row,gfnff_k_count_le,gfnff_k_rep_dense,gfnff_k_rep_list, &
+  use gfnff_vecmath,only:gfnff_k_dist_row,gfnff_k_rep_dense,gfnff_k_rep_list, &
      &                 gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_batm,gfnff_k_bend,gfnff_k_tors, &
      &                 gfnff_k_bonded,gfnff_k_bonded_block
   implicit none
@@ -153,7 +153,19 @@ contains  !> MODULE PROCEDURES START HERE
     !> one call of gfnff_logcn_grad
     real(wp),allocatable :: cn(:),dlogdcn(:),wcn(:),qtmp(:)
     real(wp),allocatable :: hb_cn(:),hb_dhh(:,:),hb_dbh(:,:,:)
-    real(wp),allocatable :: sqrab(:),srab(:)
+    !> srab: the distances of all pairs. Their squares are not stored (the array was
+    !> a seventh of all that an energy call writes): whoever needs one forms it again
+    !> from the coordinates, ((dx*dx)+(dy*dy))+(dz*dz), which is the same number
+    !> every time, here and in the kernels (sqdist in gfnff_kernels.c). The
+    !> parentheses around the products are needed for that: without them the
+    !> compiler may fuse a product and a sum into one operation where the
+    !> processor has one, and the result is then rounded differently. (gfortran
+    !> keeps to them in scalar code, which all of these places are; it does not in
+    !> loops that it turns into vector code.)
+    real(wp),allocatable :: srab(:)
+    !> partners of every atom within the cutoff of the repulsion (counted with the
+    !> distances)
+    integer,allocatable :: nrepin(:)
     !> coordinates per component, work arrays and per-component gradients of the row-wise pair loops
     real(wp),allocatable :: xs(:),ys(:),zs(:)
     real(wp),allocatable :: wa(:),wb(:),w3x(:),w3y(:),w3z(:),gsx(:),gsy(:),gsz(:)
@@ -202,7 +214,7 @@ contains  !> MODULE PROCEDURES START HERE
     ghb = 0.0d0
     gshift = 0.0d0
 
-    allocate (sqrab(n*(n+1)/2),srab(n*(n+1)/2),qtmp(n),g5tmp(3,n), &
+    allocate (srab(n*(n+1)/2),nrepin(n),qtmp(n),g5tmp(3,n), &
    &         eeqtmp(n*(n+1)/2),d3list(2,n*(n+1)/2),cn(n),dlogdcn(n),wcn(n), &
    &         hb_dhh(3,n),hb_cn(n))
     if (allocated(topo%bond_hb_B)) then
@@ -226,15 +238,18 @@ contains  !> MODULE PROCEDURES START HERE
     do i = 1,n
       d3row(i) = nd3   !> pairs d3row(i)+1..d3row(i+1) of the D3 list belong to atom i
       ij = i*(i-1)/2
-      !> The distances of the row (sqrab, srab), and how many of them are within the
-      !> cutoff of the dispersion.
-      m = gfnff_k_dist_row(i-1,xs(i),ys(i),zs(i),xs,ys,zs,dispthr,sqrab(ij+1),srab(ij+1))
+      !> The distances of the row (srab), and how many of them are within the cutoff
+      !> of the dispersion (m) and of the repulsion (nrepin).
+      m = gfnff_k_dist_row(i-1,xs(i),ys(i),zs(i),xs,ys,zs,dispthr,repthr,srab(ij+1),nrepin(i))
       if (m .eq. i-1) then
         !> all partners: d3_gradient takes such a row without reading its pairs
         nd3 = nd3+m
       else
         do j = 1,i-1
-          if (sqrab(ij+j) .lt. dispthr) then
+          dx = xs(i)-xs(j)
+          dy = ys(i)-ys(j)
+          dz = zs(i)-zs(j)
+          if (((dx*dx)+(dy*dy))+(dz*dz) .lt. dispthr) then
             nd3 = nd3+1
             d3list(1,nd3) = i
             d3list(2,nd3) = j
@@ -244,7 +259,6 @@ contains  !> MODULE PROCEDURES START HERE
 !> The loop above only runs over the off diagonal elements
 !> This initializes the unitialized diagonal to zero but does not
 !> add it to the dispersion list.
-      sqrab(ij+i) = 0.0d0
       srab(ij+i) = 0.0d0
     end do
     d3row(n+1) = nd3
@@ -258,7 +272,7 @@ contains  !> MODULE PROCEDURES START HERE
     if (allocated(nlist%q)) then
       nlist%initialized = size(nlist%q) == n
     end if
-    call gfnff_hbset0(n,at,xyz,sqrab,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
+    call gfnff_hbset0(n,at,xyz,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
     nlist%initialized = nlist%initialized.and.nhb1 <= nlist%nhb1 &
        & .and.nhb2 <= nlist%nhb2.and.nxb <= nlist%nxb
     require_update = .not.nlist%initialized
@@ -271,7 +285,7 @@ contains  !> MODULE PROCEDURES START HERE
       nlist%hbrefgeo(:,:) = xyz
     end if
     if (update.or.require_update) then
-      call gfnff_hbset(n,at,xyz,sqrab,topo,bpair,nlist,hbthr1,hbthr2)
+      call gfnff_hbset(n,at,xyz,topo,bpair,nlist,hbthr1,hbthr2)
     end if
 !      if (pr) call timer%measure(10)
 
@@ -306,26 +320,29 @@ contains  !> MODULE PROCEDURES START HERE
     !> atom iat from its own row is summed in gacc and added after the row; its entry
     !> is still zero then (later rows add to it as jat).
     !$omp parallel default(none) reduction(+:erep, g) &
-    !$omp shared(n, xs, ys, zs, zrp, srab, sqrab, repthr, param, alphanb, bpair) &
+    !$omp shared(n, xs, ys, zs, zrp, srab, nrepin, repthr, param, alphanb, bpair) &
     !$omp private(iat, jat, m, ij, k, nrp, nin, gacc, jl, wa, wb, wc, wd, we, w3x, w3y, w3z, wxj, wyj, wzj, &
-    !$omp&        gsx, gsy, gsz)
+    !$omp&        gsx, gsy, gsz, dx, dy, dz)
     allocate (jl(n),wa(n),wb(n),wc(n),wd(n),we(n),w3x(n),w3y(n),w3z(n),wxj(n),wyj(n),wzj(n))
     allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
     !$omp do
     do iat = 1,n
       m = iat*(iat-1)/2
-      nin = gfnff_k_count_le(iat-1,sqrab(m+1),repthr)
+      nin = nrepin(iat)
       if (nin .eq. 0) cycle
       if (2*nin .ge. iat-1) then
         nrp = iat-1
         call gfnff_k_rep_dense(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln,xs,ys,zs, &
-           &                   sqrab(m+1),srab(m+1),alphanb(m+1),zrp,bpair(m+1),repthr, &
+           &                   srab(m+1),alphanb(m+1),zrp,bpair(m+1),repthr, &
            &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz,erep,gacc)
       else
         nrp = 0
         do jat = 1,iat-1
           jl(nrp+1) = jat
-          nrp = nrp+merge(1,0,sqrab(m+jat) .le. repthr.and.bpair(m+jat) .ne. 1)
+          dx = xs(iat)-xs(jat)
+          dy = ys(iat)-ys(jat)
+          dz = zs(iat)-zs(jat)
+          nrp = nrp+merge(1,0,((dx*dx)+(dy*dy))+(dz*dz) .le. repthr.and.bpair(m+jat) .ne. 1)
         end do
         if (nrp .eq. 0) cycle
         do k = 1,nrp
@@ -410,7 +427,7 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!
 
 !      if (pr) call timer%measure(4,'EEQ energy and q')
-    call goed_gfnff(accuracy .gt. 1,n,at,sqrab,srab,&         ! modified version
+    call goed_gfnff(accuracy .gt. 1,n,at,srab,&         ! modified version
    &                dfloat(ichrg),eeqtmp,cn,nlist%q,ees,solvation,param,topo,io,eeqgam)  ! without dq/dr
 !    if (pr) call timer%measure(4)
 
@@ -445,7 +462,7 @@ contains  !> MODULE PROCEDURES START HERE
     !> formed here in the order of j. Every term has the same value and is added in
     !> the same order as in the former loop over pairs.
     !$omp parallel default(none) reduction (+:g) &
-    !$omp shared(nlist,n,sqrab,srab,eeqtmp,xs,ys,zs,eeqgam) &
+    !$omp shared(nlist,n,srab,eeqtmp,xs,ys,zs,eeqgam) &
     !$omp private(i,j,k,gacc,wa,w3x,w3y,w3z,gsx,gsy,gsz)
     allocate (wa(n),w3x(n),w3y(n),w3z(n))
     allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
@@ -453,7 +470,7 @@ contains  !> MODULE PROCEDURES START HERE
     do i = 1,n
       if (i .eq. 1) cycle
       k = i*(i-1)/2
-      call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
+      call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,srab(k+1), &
          &                eeqgam(k+1),eeqtmp(k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
       gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
       gsy(i) = gsy(i)+gacc(2)
@@ -530,8 +547,8 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!!!!!!
 
       !$omp parallel do default(none) reduction(+:erep, g) &
-      !$omp shared(topo, param, at, sqrab, srab, xyz) &
-      !$omp private(i, iat, jat, ij, xa, ya, za, dx, dy, dz, r2, rab, ati, atj, &
+      !$omp shared(topo, param, at, srab, xyz) &
+      !$omp private(i, iat, jat, ij, xa, ya, za, dx, dy, dz, rab, ati, atj, &
       !$omp& alpha, repab, t16, t19, t26, t27)
       do i = 1,topo%nbond
         iat = topo%blist(1,i)
@@ -543,7 +560,6 @@ contains  !> MODULE PROCEDURES START HERE
         dx = xa-xyz(1,jat)
         dy = ya-xyz(2,jat)
         dz = za-xyz(3,jat)
-        r2 = sqrab(ij)
         rab = srab(ij)
         ati = at(iat)
         atj = at(jat)
@@ -691,7 +707,7 @@ contains  !> MODULE PROCEDURES START HERE
         b3z(i) = param%zb3atm(at(i))
       end do
       !$omp parallel default(none) reduction(+:ebatm, g) &
-      !$omp shared(xyz, srab, sqrab, topo, b3f, b3z) &
+      !$omp shared(xyz, srab, topo, b3f, b3z) &
       !$omp private(i, j, k, l, m, ij, nrp, nin, bin, bout)
       allocate (bin(b3blk,16),bout(b3blk,11))
       !$omp do schedule(static)
@@ -702,14 +718,12 @@ contains  !> MODULE PROCEDURES START HERE
           j = topo%b3list(1,nin+i)
           k = topo%b3list(2,nin+i)
           l = topo%b3list(3,nin+i)
+          !> (columns 1-3, the squared distances: the kernel, from columns 8-16)
           ij = min(j,k)+max(j,k)*(max(j,k)-1)/2
-          bin(i,1) = sqrab(ij)
           bin(i,4) = srab(ij)
           ij = min(k,l)+max(k,l)*(max(k,l)-1)/2
-          bin(i,2) = sqrab(ij)
           bin(i,5) = srab(ij)
           ij = min(j,l)+max(j,l)*(max(j,l)-1)/2
-          bin(i,3) = sqrab(ij)
           bin(i,6) = srab(ij)
           bin(i,7) = b3f(j)*b3f(k)*b3f(l)*b3z(j)*b3z(k)*b3z(l)
           bin(i,8) = xyz(1,k)-xyz(1,j)
@@ -756,13 +770,13 @@ contains  !> MODULE PROCEDURES START HERE
 
     if (nlist%nhb1 .gt. 0) then
       !$omp parallel do default(none) reduction(+:ehb, g) &
-      !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
+      !$omp shared(topo, nlist, param, n, at, xyz, srab) &
       !$omp private(i, j, k, l, etmp, g3tmp)
       do i = 1,nlist%nhb1
         j = nlist%hblist1(1,i)
         k = nlist%hblist1(2,i)
         l = nlist%hblist1(3,i)
-        call abhgfnff_eg1(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab,etmp,g3tmp,param,topo)
+        call abhgfnff_eg1(n,j,k,l,at,xyz,nlist%hbq,srab,etmp,g3tmp,param,topo)
         g(1:3,j) = g(1:3,j)+g3tmp(1:3,1)
         g(1:3,k) = g(1:3,k)+g3tmp(1:3,2)
         g(1:3,l) = g(1:3,l)+g3tmp(1:3,3)
@@ -779,7 +793,7 @@ contains  !> MODULE PROCEDURES START HERE
       g5tmp = 0.0_wp
       allocate (hbga(3,n),hbgt(3,n))
       !$omp parallel do default(none) reduction(+:ehb, g) &
-      !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
+      !$omp shared(topo, nlist, param, n, at, xyz, srab) &
       !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch, hbga, hbgt) firstprivate(g5tmp)
       do i = 1,nlist%nhb2
         j = nlist%hblist2(1,i)
@@ -788,7 +802,7 @@ contains  !> MODULE PROCEDURES START HERE
         !Carbonyl case R-C=O...H_A, Nitro case R-N=O...H_A
         if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and. &
            & (at(topo%nb(1,k)) .eq. 6.or.at(topo%nb(1,k)) .eq. 7)) then
-          call abhgfnff_eg3(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
+          call abhgfnff_eg3(n,j,k,l,at,xyz,nlist%hbq,srab, &
              & etmp,g5tmp,param,topo,hbga,hbgt)
           !> touched: A, B, H, C = nb(1,B) and the neighbours of C
           hbtouch(1:4) = [j,k,l,topo%nb(1,k)]
@@ -802,11 +816,11 @@ contains  !> MODULE PROCEDURES START HERE
         else
           if (at(k) .eq. 7.and.topo%nb(20,k) .eq. 2) then
             !N hetero aromat
-            call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
+            call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,nlist%hbq,srab, &
                & etmp,g5tmp,param,topo)
           else
             !Default
-            call abhgfnff_eg2new(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
+            call abhgfnff_eg2new(n,j,k,l,at,xyz,nlist%hbq,srab, &
                & etmp,g5tmp,param,topo)
           end if
           hbtouch(1:3) = [j,k,l]
@@ -885,12 +899,11 @@ contains  !> MODULE PROCEDURES START HERE
       end do
 
 !> just for fit De calc
-      sqrab = 1.d+12
       srab = 1.d+6
       cn = 0
 !> asymtotically for R=inf, Etot is the SIE contaminted EES
 !> which is computed here to get the atomization energy De,n,at(n)
-      call goed_gfnff(.true.,n,at,sqrab,srab,dfloat(ichrg),eeqtmp,cn,qtmp,eesinf,solvation,param,topo,io,eeqgam)
+      call goed_gfnff(.true.,n,at,srab,dfloat(ichrg),eeqtmp,cn,qtmp,eesinf,solvation,param,topo,io,eeqgam)
       de = -(etot-eesinf)
     end if
 !> write resusts to res type
@@ -1521,7 +1534,7 @@ contains  !> MODULE PROCEDURES START HERE
 !       based on charge densities obtained by a neural network
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-  subroutine goed_gfnff(single,n,at,sqrab,r,chrg,eeqtmp,cn,q,es,gbsa,param,topo,io,gam)
+  subroutine goed_gfnff(single,n,at,r,chrg,eeqtmp,cn,q,es,gbsa,param,topo,io,gam)
     use iso_c_binding,only:c_loc,c_intptr_t
     use iso_fortran_env,only:int64
     implicit none
@@ -1531,7 +1544,6 @@ contains  !> MODULE PROCEDURES START HERE
     logical,intent(in)  :: single     !> real*4 flag for solver
     integer,intent(in)  :: n          !> number of atoms
     integer,intent(in)  :: at(n)      !> ordinal numbers
-    real(wp),intent(in)  :: sqrab(n*(n+1)/2)   !> squared dist
     real(wp),intent(in)  :: r(n*(n+1)/2)       !> dist
     real(wp),intent(in)  :: chrg       !> total charge on system
     real(wp),intent(in)  :: cn(n)      !> CN
@@ -1632,7 +1644,7 @@ contains  !> MODULE PROCEDURES START HERE
 !> setup A matrix
         !> (rows in turn to the threads: the work of a row grows with its number)
         !$omp parallel default(none) &
-        !$omp shared(topo,n,sqrab,r,eeqtmp,A,at,gam,full) &
+        !$omp shared(topo,n,r,eeqtmp,A,at,gam,full) &
         !$omp private(i,j,k)
         !$omp do schedule(static,1)
         do i = 1,n
@@ -1738,14 +1750,13 @@ contains  !> MODULE PROCEDURES START HERE
   end subroutine gfnff_hbq_update
 
 !> subroutine for case 1: A...H...B
-  subroutine abhgfnff_eg1(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg1(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,3)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp,dd24a,dd24b
@@ -1775,18 +1786,21 @@ contains  !> MODULE PROCEDURES START HERE
     call hbonds(A,B,ca,cb,param,topo)
 
 !     A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !     A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !     B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -1832,9 +1846,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = bas*rterm
 
 !     gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
 
     aterm = -aci*bas*rdamp*qh
     sterm = -rdamp*bas*qhoutl
@@ -1892,14 +1903,13 @@ contains  !> MODULE PROCEDURES START HERE
   end subroutine abhgfnff_eg1
 
 !subroutine for case 2: A-H...B including orientation of neighbors at B
-  subroutine abhgfnff_eg2new(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg2new(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
@@ -1959,18 +1969,21 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 
 !     A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !     A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !     B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2025,9 +2038,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = -rdamp*qhoutl*const
 
 !     gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
 
     aterm = -rdamp*qh*outl_nb_tot*const
     nbterm = -rdamp*qh*outl*const
@@ -2117,14 +2127,13 @@ contains  !> MODULE PROCEDURES START HERE
   end subroutine abhgfnff_eg2new
 
 !> subroutine for case 2: A-H...B including LP position
-  subroutine abhgfnff_eg2_rnr(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg2_rnr(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   !> squared dist
     real(wp) :: srab(n*(n+1)/2)    !> dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
@@ -2210,18 +2219,21 @@ contains  !> MODULE PROCEDURES START HERE
     end if
 
 !> A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !> A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !> B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2281,9 +2293,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = -rdamp*qhoutl*const
 
 !> gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     dralp(1:3) = xyz(1:3,A)-lp(1:3)
     drblp(1:3) = xyz(1:3,B)-lp(1:3)
 
@@ -2406,7 +2415,7 @@ contains  !> MODULE PROCEDURES START HERE
 !> subroutine for case 3: A-H...B, B is 0=C including two in plane LPs at B
 !> this is the multiplicative version of incorporationg etors and ebend
 !> equal to abhgfnff_eg2_new multiplied by etors and eangl
-  subroutine abhgfnff_eg3(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo,gangl,gtors)
+  subroutine abhgfnff_eg3(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo,gangl,gtors)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
@@ -2414,7 +2423,6 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) :: xyz(3,n),energy,gdr(3,n)
     real(wp) :: gangl(3,n),gtors(3,n)   !> work space (no values in or out)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
@@ -2514,18 +2522,21 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 
 !> A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !> A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !> B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2629,9 +2640,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = -rdamp*qhoutl*eangl*etors*const
 
 !> gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
 
     aterm = -rdamp*qh*outl_nb_tot*eangl*etors*const
     nbterm = -rdamp*qh*outl*eangl*etors*const
@@ -2742,14 +2750,13 @@ contains  !> MODULE PROCEDURES START HERE
 
 !> subroutine for case 3: A-H...B, B is 0=C including two in plane LPs at B
 !> this is the multiplicative version of incorporationg etors and ebend without neighbor LP
-  subroutine abhgfnff_eg3_mul(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg3_mul(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,C,D,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
@@ -2820,18 +2827,21 @@ contains  !> MODULE PROCEDURES START HERE
     ntors = nbc-nbb
 
 !> A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !> A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !> B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -2917,9 +2927,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = -rdamp*qhoutl*const*eangl*etors
 
 !> gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
 
     aterm = -rdamp*qh*etors*eangl*const
     dterm = -qhoutl*etors*eangl*const
@@ -2991,14 +2998,13 @@ contains  !> MODULE PROCEDURES START HERE
 !> subroutine for case 3: A-H...B, B is 0=C including two in plane LPs at B
 !> this is the additive version of incorporationg etors and ebend
 !> This subroutine is currently unused
-  subroutine abhgfnff_eg3_add(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg3_add(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,C,D,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
-    real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
@@ -3068,18 +3074,21 @@ contains  !> MODULE PROCEDURES START HERE
     ntors = nbc-nbb
 
 !> A-B distance
+    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
     ij = lina(A,B)
-    rab2 = sqrab(ij)
+    rab2 = ((drab(1)*drab(1))+(drab(2)*drab(2)))+(drab(3)*drab(3))   !> see srab in gfnff_eg
     rab = srab(ij)
 
 !> A-H distance
+    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
     ij = lina(A,H)
-    rah2 = sqrab(ij)
+    rah2 = ((drah(1)*drah(1))+(drah(2)*drah(2)))+(drah(3)*drah(3))   !> see srab in gfnff_eg
     rah = srab(ij)
 
 !> B-H distance
+    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
     ij = lina(B,H)
-    rbh2 = sqrab(ij)
+    rbh2 = ((drbh(1)*drbh(1))+(drbh(2)*drbh(2)))+(drbh(3)*drbh(3))   !> see srab in gfnff_eg
     rbh = srab(ij)
 
     rahprbh = rah+rbh+1.d-12
@@ -3167,9 +3176,6 @@ contains  !> MODULE PROCEDURES START HERE
     energy = -rdamp*qhoutl*const+etors+eangl
 
 !> gradient
-    drah(1:3) = xyz(1:3,A)-xyz(1:3,H)
-    drbh(1:3) = xyz(1:3,B)-xyz(1:3,H)
-    drab(1:3) = xyz(1:3,A)-xyz(1:3,B)
 
     aterm = -rdamp*qh*const
     dterm = -qhoutl*const
