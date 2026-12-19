@@ -64,9 +64,6 @@ set(
 IF(WITH_GBSA)
 add_definitions(-DWITH_GBSA)
 ENDIF()
-IF(WITH_VECMATH)
-add_definitions(-DWITH_VECMATH)
-ENDIF()
 
 # gfnff-lib sources
 set(srcs)

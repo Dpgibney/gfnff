@@ -23,7 +23,7 @@
 module gfnff_cn
   use iso_fortran_env,only:wp => real64
   use gfnff_data_types,only:TGFFData
-  use gfnff_vecmath,only:gfnff_vexp,gfnff_verf
+  use gfnff_vecmath,only:gfnff_verf,gfnff_k_cn_grad_row
   implicit none
   private
   public :: gfnff_dlogcoord
@@ -249,14 +249,7 @@ contains  !> MODULE PROCEDURES START HERE
       end do
       np = m
       if (k .eq. 0) cycle
-#ifdef WITH_VECMATH
-      !$omp simd
-      do j = 1,k
-        we(j) = erf(we(j))
-      end do
-#else
       call gfnff_verf(k,we)
-#endif
       do j = 1,k
         erfCN = 0.5_wp*(1.0_wp+we(j))
         cn(i) = cn(i)+erfCN
@@ -306,10 +299,12 @@ contains  !> MODULE PROCEDURES START HERE
     do i = 1,n
       wl(i) = w(i)*dlogdcn(i)
     end do
-    !> Row-wise: logcn_grad_row computes the terms of atom i with its partners in
-    !> loops without dependencies between iterations (the exponentials by gfnff_vexp
-    !> in between), and the terms are added in the order of j: the same values in
-    !> the same order as in a loop over the pairs.
+    !> Row-wise: a kernel (gfnff_k_cn_grad_row, gfnff_kernels.c) computes the terms
+    !>   p = (w(i)*dlogdcn(i)+w(j)*dlogdcn(j)) * derfCN/dr * (r_j - r_i)/r,
+    !>   derfCN/dr = kn/sqrtpi*exp(-kn**2*dr**2)/r0, dr = (r-r0)/r0
+    !> of atom i with its partners in loops without dependencies between iterations
+    !> (the exponentials by gfnff_vexp in between), and the terms are added in the
+    !> order of j: the same values in the same order as in a loop over the pairs.
     do i = 2,n
       ioff = prow(i)
       m = prow(i+1)-ioff
@@ -321,7 +316,7 @@ contains  !> MODULE PROCEDURES START HERE
         wy(k) = xyz(2,j)
         wz(k) = xyz(3,j)
       end do
-      call logcn_grad_row(m,xyz(1,i),xyz(2,i),xyz(3,i),wx,wy,wz,pr(ioff+1),pr0(ioff+1),wf,we,px,py,pz)
+      call gfnff_k_cn_grad_row(m,xyz(1,i),xyz(2,i),xyz(3,i),wx,wy,wz,pr(ioff+1),pr0(ioff+1),wf,we,px,py,pz)
       gacc = 0.0_wp
       do k = 1,m
         j = pj(ioff+k)
@@ -335,51 +330,6 @@ contains  !> MODULE PROCEDURES START HERE
       g(:,i) = g(:,i)+gacc
     end do
   end subroutine gfnff_logcn_grad
-
-!========================================================================================!
-
-  subroutine logcn_grad_row(m,xi,yi,zi,xj,yj,zj,r,r0,f,ex,px,py,pz)
-!*****************************************************************
-!* Terms of gfnff_logcn_grad of atom i with m partners j:
-!*   p = f * derfCN/dr * (r_j - r_i)/r,
-!*   derfCN/dr = kn/sqrtpi*exp(-kn**2*dr**2)/r0, dr = (r-r0)/r0.
-!* ex is a work array. The exponentials are evaluated between
-!* two loops that vectorize, by gfnff_vexp: the values of the
-!* scalar exp, i.e. those of a loop over pairs. With WITH_VECMATH
-!* it is the vector exp of the math library instead (the values
-!* differ in the last bits).
-!*****************************************************************
-    implicit none
-    integer,intent(in) :: m
-    real(wp),intent(in) :: xi,yi,zi
-    real(wp),intent(in) :: xj(m),yj(m),zj(m),r(m),r0(m),f(m)
-    real(wp),intent(inout) :: ex(m)
-    real(wp),intent(out) :: px(m),py(m),pz(m)
-    integer :: k
-    real(wp) :: dr,derivative
-    real(wp),parameter :: kn = -7.5_wp
-    real(wp),parameter :: sqrtpi = 1.77245385091_wp
-    !$omp simd private(dr)
-    do k = 1,m
-      dr = (r(k)-r0(k))/r0(k)
-      ex(k) = -kn**2*dr*dr
-    end do
-#ifdef WITH_VECMATH
-    !$omp simd
-    do k = 1,m
-      ex(k) = exp(ex(k))
-    end do
-#else
-    call gfnff_vexp(m,ex)
-#endif
-    !$omp simd private(derivative)
-    do k = 1,m
-      derivative = kn/sqrtpi*ex(k)/r0(k)
-      px(k) = f(k)*(derivative*(xj(k)-xi)/r(k))
-      py(k) = f(k)*(derivative*(yj(k)-yi)/r(k))
-      pz(k) = f(k)*(derivative*(zj(k)-zi)/r(k))
-    end do
-  end subroutine logcn_grad_row
 
 end module gfnff_cn
 

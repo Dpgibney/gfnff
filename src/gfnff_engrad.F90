@@ -28,7 +28,8 @@ module gfnff_engrad_module
   use gfnff_param,only:sqrtZr4r2
   use gfnff_helpers
   use gfnff_math_wrapper
-  use gfnff_vecmath,only:gfnff_vexp,gfnff_verf
+  use gfnff_vecmath,only:gfnff_k_dist_row,gfnff_k_count_le,gfnff_k_rep_dense,gfnff_k_rep_list, &
+     &                 gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_batm
   implicit none
   private
   public :: gfnff_eg,gfnff_results
@@ -147,6 +148,10 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: wa(:),wb(:),w3x(:),w3y(:),w3z(:),gsx(:),gsy(:),gsz(:)
     real(wp),allocatable :: wc(:),wd(:),we(:),wxj(:),wyj(:),wzj(:)
     real(wp),allocatable :: zrp(:)   !> repz of every atom
+    !> bonded three-body term: charge factor and element parameter of every atom,
+    !> input and output of the kernel for b3blk triples
+    real(wp),allocatable :: b3f(:),b3z(:),bin(:,:),bout(:,:)
+    integer,parameter :: b3blk = 128
     integer,allocatable :: jl(:)
     integer :: nrp,nin
     !> pairs of the CN gradient (gfnff_logcn makes the list, gfnff_logcn_grad uses it)
@@ -204,17 +209,9 @@ contains  !> MODULE PROCEDURES START HERE
     do i = 1,n
       d3row(i) = nd3   !> pairs d3row(i)+1..d3row(i+1) of the D3 list belong to atom i
       ij = i*(i-1)/2
-      !> The distances of the row, in a loop that vectorizes, and how many of them are
-      !> within the cutoff of the dispersion.
-      m = 0
-      !$omp simd reduction(+:m)
-      do j = 1,i-1
-        sqrab(ij+j) = (xs(i)-xs(j))**2+&
- &                    (ys(i)-ys(j))**2+&
- &                    (zs(i)-zs(j))**2
-        srab(ij+j) = sqrt(sqrab(ij+j))
-        if (sqrab(ij+j) .lt. dispthr) m = m+1
-      end do
+      !> The distances of the row (sqrab, srab), and how many of them are within the
+      !> cutoff of the dispersion.
+      m = gfnff_k_dist_row(i-1,xs(i),ys(i),zs(i),xs,ys,zs,dispthr,sqrab(ij+1),srab(ij+1))
       if (m .eq. i-1) then
         !> all partners: d3_gradient takes such a row without reading its pairs
         nd3 = nd3+m
@@ -278,15 +275,16 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(2,'non bonded repulsion')
-    !> Row-wise: rep_row computes the terms of atom iat with its partners jat < iat in
-    !> loops without dependencies between iterations (the exponentials by gfnff_vexp in
-    !> between), and the terms are added in the order of jat: every term has the same
-    !> value and is added in the same order as in the former loop over pairs. The
-    !> partners that count are those within the cutoff that are not bonded to iat.
-    !> If at least half of a row is within the cutoff (always, for a molecule smaller
-    !> than the cutoff of 22 bohr), the row is computed as it is stored, contiguous
-    !> in jat (rep_row_dense), with zero for the partners that do not count: adding
-    !> zero changes no sum. Otherwise the partners that count are collected first.
+    !> Row-wise: a kernel (gfnff_kernels.c) computes the terms of atom iat with its
+    !> partners jat < iat in loops without dependencies between iterations (the
+    !> exponentials by gfnff_vexp in between), and the terms are added in the order of
+    !> jat: every term has the same value and is added in the same order as in the
+    !> former loop over pairs. The partners that count are those within the cutoff
+    !> that are not bonded to iat. If at least half of a row is within the cutoff
+    !> (always, for a molecule smaller than the cutoff of 22 bohr), the row is computed
+    !> as it is stored, contiguous in jat (gfnff_k_rep_dense, which also adds the terms
+    !> to the partners), with zero for the partners that do not count: adding zero
+    !> changes no sum. Otherwise the partners that count are collected first.
     !> The gradient is summed per component (gsx, gsy, gsz of this thread); that of
     !> atom iat from its own row is summed in gacc and added after the row; its entry
     !> is still zero then (later rows add to it as jat).
@@ -299,23 +297,13 @@ contains  !> MODULE PROCEDURES START HERE
     !$omp do
     do iat = 1,n
       m = iat*(iat-1)/2
-      nin = 0
-      !$omp simd reduction(+:nin)
-      do jat = 1,iat-1
-        if (sqrab(m+jat) .le. repthr) nin = nin+1
-      end do
+      nin = gfnff_k_count_le(iat-1,sqrab(m+1),repthr)
       if (nin .eq. 0) cycle
       if (2*nin .ge. iat-1) then
         nrp = iat-1
-        call rep_row_dense(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln,xs,ys,zs, &
-           &               sqrab(m+1),srab(m+1),topo%alphanb(m+1),zrp,topo%bpair(m+1),repthr, &
-           &               wd,we,w3x,w3y,w3z)
-        !$omp simd
-        do k = 1,nrp
-          gsx(k) = gsx(k)+w3x(k)
-          gsy(k) = gsy(k)+w3y(k)
-          gsz(k) = gsz(k)+w3z(k)
-        end do
+        call gfnff_k_rep_dense(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln,xs,ys,zs, &
+           &                   sqrab(m+1),srab(m+1),topo%alphanb(m+1),zrp,topo%bpair(m+1),repthr, &
+           &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz)
       else
         nrp = 0
         do jat = 1,iat-1
@@ -333,8 +321,8 @@ contains  !> MODULE PROCEDURES START HERE
           wyj(k) = ys(jat)
           wzj(k) = zs(jat)
         end do
-        call rep_row(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln, &
-           &         wxj,wyj,wzj,wa,wb,wc,wd,we,w3x,w3y,w3z)
+        call gfnff_k_rep_list(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln, &
+           &                  wxj,wyj,wzj,wa,wb,wc,wd,we,w3x,w3y,w3z)
         do k = 1,nrp
           jat = jl(k)
           gsx(jat) = gsx(jat)+w3x(k)
@@ -426,22 +414,30 @@ contains  !> MODULE PROCEDURES START HERE
 ! ES part
 !!!!!!!!
 !      if (pr) call timer%measure(6,'EEQ gradient')
-    !> Row-wise: the pair terms of atom i with all j < i are computed by es_row from
-    !> contiguous data (coordinates per component, the packed pair arrays) in loops
-    !> without dependencies between iterations; the exponentials are evaluated by
-    !> gfnff_vexp in between. Every term has the same value and is added in the same
-    !> order as in the former loop over pairs.
+    !> Row-wise: the pair terms of atom i with all j < i are computed by a kernel
+    !> (gfnff_k_es_row, gfnff_kernels.c) from contiguous data (coordinates per
+    !> component, the packed pair arrays) in loops without dependencies between
+    !> iterations; the exponentials are evaluated by gfnff_vexp in between. The kernel
+    !> subtracts the terms from the gradients of the partners; their sum for atom i is
+    !> formed here in the order of j. Every term has the same value and is added in
+    !> the same order as in the former loop over pairs.
     !$omp parallel default(none) reduction (+:g) &
     !$omp shared(nlist,n,sqrab,srab,eeqtmp,xs,ys,zs) &
-    !$omp private(i,k,gacc,wa,w3x,w3y,w3z,gsx,gsy,gsz)
+    !$omp private(i,j,k,gacc,wa,w3x,w3y,w3z,gsx,gsy,gsz)
     allocate (wa(n),w3x(n),w3y(n),w3z(n))
     allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
     !$omp do
     do i = 1,n
       if (i .eq. 1) cycle
       k = i*(i-1)/2
-      call es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
-         &        eeqtmp(1,k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
+      call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
+         &                eeqtmp(1,k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz)
+      gacc = 0.0_wp
+      do j = 1,i-1
+        gacc(1) = gacc(1)+w3x(j)
+        gacc(2) = gacc(2)+w3y(j)
+        gacc(3) = gacc(3)+w3z(j)
+      end do
       gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
       gsy(i) = gsy(i)+gacc(2)
       gsz(i) = gsz(i)+gacc(3)
@@ -624,20 +620,71 @@ contains  !> MODULE PROCEDURES START HERE
 
 !      if (pr) call timer%measure(9,'bonded ATM')
     if (topo%nbatm .gt. 0) then
-      !$omp parallel do default(none) reduction(+:ebatm, g) &
-      !$omp shared(n, at, xyz, srab, sqrab, topo, param) &
-      !$omp private(i, j, k, l, etmp, g3tmp)
-      do i = 1,topo%nbatm
-        j = topo%b3list(1,i)
-        k = topo%b3list(2,i)
-        l = topo%b3list(3,i)
-        call batmgfnff_eg(n,j,k,l,at,xyz,topo%qa,sqrab,srab,etmp,g3tmp,param)
-        g(1:3,j) = g(1:3,j)+g3tmp(1:3,1)
-        g(1:3,k) = g(1:3,k)+g3tmp(1:3,2)
-        g(1:3,l) = g(1:3,l)+g3tmp(1:3,3)
-        ebatm = ebatm+etmp
+      !> The terms of b3blk triples at a time: what a triple needs is collected
+      !> (distances, strength c9 = product of the charge factors and element
+      !> parameters of its atoms, distance vectors), a kernel (gfnff_k_batm,
+      !> gfnff_kernels.c) computes energies and gradients in a loop without
+      !> dependencies between iterations, and they are added in the order of the
+      !> triples: the same values in the same order as in a loop over the triples
+      !> (the term is the one of the D3 ATM code).
+      allocate (b3f(n),b3z(n))
+      do i = 1,n
+        b3f(i) = min(max(1.d0-3.0d0*topo%qa(i),-4.0d0),4.0d0)
+        b3z(i) = param%zb3atm(at(i))
       end do
-      !$omp end parallel do
+      !$omp parallel default(none) reduction(+:ebatm, g) &
+      !$omp shared(xyz, srab, sqrab, topo, b3f, b3z) &
+      !$omp private(i, j, k, l, m, ij, nrp, nin, bin, bout)
+      allocate (bin(b3blk,16),bout(b3blk,11))
+      !$omp do schedule(static)
+      do m = 1,(topo%nbatm+b3blk-1)/b3blk
+        nin = (m-1)*b3blk               !> triples before this block
+        nrp = min(b3blk,topo%nbatm-nin) !> triples of this block
+        do i = 1,nrp
+          j = topo%b3list(1,nin+i)
+          k = topo%b3list(2,nin+i)
+          l = topo%b3list(3,nin+i)
+          ij = min(j,k)+max(j,k)*(max(j,k)-1)/2
+          bin(i,1) = sqrab(ij)
+          bin(i,4) = srab(ij)
+          ij = min(k,l)+max(k,l)*(max(k,l)-1)/2
+          bin(i,2) = sqrab(ij)
+          bin(i,5) = srab(ij)
+          ij = min(j,l)+max(j,l)*(max(j,l)-1)/2
+          bin(i,3) = sqrab(ij)
+          bin(i,6) = srab(ij)
+          bin(i,7) = b3f(j)*b3f(k)*b3f(l)*b3z(j)*b3z(k)*b3z(l)
+          bin(i,8) = xyz(1,k)-xyz(1,j)
+          bin(i,9) = xyz(2,k)-xyz(2,j)
+          bin(i,10) = xyz(3,k)-xyz(3,j)
+          bin(i,11) = xyz(1,l)-xyz(1,j)
+          bin(i,12) = xyz(2,l)-xyz(2,j)
+          bin(i,13) = xyz(3,l)-xyz(3,j)
+          bin(i,14) = xyz(1,l)-xyz(1,k)
+          bin(i,15) = xyz(2,l)-xyz(2,k)
+          bin(i,16) = xyz(3,l)-xyz(3,k)
+        end do
+        call gfnff_k_batm(nrp,b3blk,bin,bout)
+        do i = 1,nrp
+          j = topo%b3list(1,nin+i)
+          k = topo%b3list(2,nin+i)
+          l = topo%b3list(3,nin+i)
+          g(1,j) = g(1,j)+bout(i,2)
+          g(2,j) = g(2,j)+bout(i,3)
+          g(3,j) = g(3,j)+bout(i,4)
+          g(1,k) = g(1,k)+bout(i,5)
+          g(2,k) = g(2,k)+bout(i,6)
+          g(3,k) = g(3,k)+bout(i,7)
+          g(1,l) = g(1,l)+bout(i,8)
+          g(2,l) = g(2,l)+bout(i,9)
+          g(3,l) = g(3,l)+bout(i,10)
+          ebatm = ebatm+bout(i,1)
+        end do
+      end do
+      !$omp end do
+      deallocate (bin,bout)
+      !$omp end parallel
+      deallocate (b3f,b3z)
     end if
 !      if (pr) call timer%measure(9)
 
@@ -1480,7 +1527,7 @@ contains  !> MODULE PROCEDURES START HERE
       if (i .gt. 1) then
         !> row of atom i: gammij and erf(gammij*r)/r for all j < i (same values as
         !> from a loop over the pairs)
-        call eeq_row(i-1,gam(k+1),r(k+1),eeqtmp(1,k+1),A(1,i))
+        call gfnff_k_eeq_row(i-1,gam(k+1),r(k+1),eeqtmp(1,k+1),A(1,i))
         if (full) then
           do j = 1,i-1
             A(i,j) = A(j,i)
@@ -1553,188 +1600,6 @@ contains  !> MODULE PROCEDURES START HERE
 ! HB energy and analytical gradient
 !ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 
-!> subroutine for case 1: A...H...B
-  subroutine eeq_row(m,gam,r,eeq,acol)
-!> EEQ matrix elements of atom i with j = 1..m: eeq(1,j) = gammij = 1/sqrt(alp_i+alp_j)
-!> (gam, see gfnff_eeqgam_update), eeq(2,j) = erf(gammij*r_ij) and acol(j) =
-!> eeq(2,j)/r_ij. The error functions of the row are evaluated by gfnff_verf: the
-!> values of the scalar erf, which is exactly 1 in double precision from 5.93 on, i.e.
-!> for pairs further apart than about 9 bohr (most pairs of a larger molecule).
-!>
-!> WITH_VECMATH (a build option, off by default) uses the vector exp and erf of the math
-!> library in the row kernels (eeq_row, rep_row, es_row, logcn_grad_row, gfnff_logcn).
-!> Those differ from the scalar functions in the last bits, so results are no longer
-!> bit-identical to the default build, only equal to rounding.
-    implicit none
-    integer,intent(in) :: m
-    real(wp),intent(in) :: gam(m),r(m)
-    real(wp),intent(out) :: eeq(2,m),acol(m)
-    integer :: j
-    !$omp simd
-    do j = 1,m
-      eeq(1,j) = gam(j)
-      acol(j) = gam(j)*r(j)
-    end do
-#ifdef WITH_VECMATH
-    !$omp simd
-    do j = 1,m
-      acol(j) = erf(acol(j))
-    end do
-#else
-    call gfnff_verf(m,acol)
-#endif
-    !$omp simd
-    do j = 1,m
-      eeq(2,j) = acol(j)
-      acol(j) = acol(j)/r(j)
-    end do
-  end subroutine eeq_row
-
-  subroutine rep_row(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,rab,alp,zj_rep,ex,e,r3x,r3y,r3z)
-!> Non-bonded repulsion of atom i with m partners, as in the pair loop this replaces:
-!> t16 = rab**1.5, t8 = t16*alp, t26 = exp(-t8)*repz(i)*repz(j)*repscal, energy
-!> e = t26/rab and r3 = (r_i-r_j)*t26*(1.5*t8+1)/t16**2. ex is a work array. The
-!> exponentials are evaluated between two loops that vectorize, by gfnff_vexp: the
-!> values of the scalar exp, i.e. those of the pair loop.
-    implicit none
-    integer,intent(in) :: m
-    real(wp),intent(in) :: xi,yi,zi,zi_rep,repscal
-    real(wp),intent(in) :: xj(m),yj(m),zj(m),rab(m),alp(m),zj_rep(m)
-    real(wp),intent(inout) :: ex(m)
-    real(wp),intent(out) :: e(m),r3x(m),r3y(m),r3z(m)
-    integer :: k
-    real(wp) :: t8,t16,t19,t26,t27
-
-    !$omp simd
-    do k = 1,m
-      e(k) = rab(k)*sqrt(rab(k)) !> t16 = r2**0.75, without a pow() call
-      ex(k) = -(e(k)*alp(k))
-    end do
-#ifdef WITH_VECMATH
-    !$omp simd
-    do k = 1,m
-      ex(k) = exp(ex(k))
-    end do
-#else
-    call gfnff_vexp(m,ex)
-#endif
-    !$omp simd private(t8,t16,t19,t26,t27)
-    do k = 1,m
-      t16 = e(k)
-      t19 = t16*t16
-      t8 = t16*alp(k)
-      t26 = ex(k)*zi_rep*zj_rep(k)*repscal
-      e(k) = t26/rab(k)
-      t27 = t26*(1.5d0*t8+1.0d0)/t19
-      r3x(k) = (xi-xj(k))*t27
-      r3y(k) = (yi-yj(k))*t27
-      r3z(k) = (zi-zj(k))*t27
-    end do
-  end subroutine rep_row
-
-  subroutine rep_row_dense(m,xi,yi,zi,zi_rep,repscal,xj,yj,zj,r2,rab,alp,zj_rep,bp,thr,ex,e,r3x,r3y,r3z)
-!> rep_row for the partners j = 1..m of atom i as they are stored (no partner is left
-!> out): r2 and rab are the squared distances and the distances, bp tells which
-!> partners are bonded to i (1). A partner counts if r2 <= thr and it is not bonded;
-!> for the others e and r3 are zero (their exponent is replaced by a harmless one).
-    implicit none
-    integer,intent(in) :: m
-    real(wp),intent(in) :: xi,yi,zi,zi_rep,repscal,thr
-    real(wp),intent(in) :: xj(m),yj(m),zj(m),r2(m),rab(m),alp(m),zj_rep(m)
-    integer,intent(in) :: bp(m)
-    real(wp),intent(inout) :: ex(m)
-    real(wp),intent(out) :: e(m),r3x(m),r3y(m),r3z(m)
-    integer :: k
-    real(wp) :: t8,t16,t19,t26,t27
-
-    !$omp simd
-    do k = 1,m
-      e(k) = rab(k)*sqrt(rab(k))
-      ex(k) = merge(-(e(k)*alp(k)),-1.0_wp,r2(k) .le. thr.and.bp(k) .ne. 1)
-    end do
-#ifdef WITH_VECMATH
-    !$omp simd
-    do k = 1,m
-      ex(k) = exp(ex(k))
-    end do
-#else
-    call gfnff_vexp(m,ex)
-#endif
-    !$omp simd private(t8,t16,t19,t26,t27)
-    do k = 1,m
-      t16 = e(k)
-      t19 = t16*t16
-      t8 = t16*alp(k)
-      t26 = ex(k)*zi_rep*zj_rep(k)*repscal
-      t27 = t26*(1.5d0*t8+1.0d0)/t19
-      if (r2(k) .le. thr.and.bp(k) .ne. 1) then
-        e(k) = t26/rab(k)
-        r3x(k) = (xi-xj(k))*t27
-        r3y(k) = (yi-yj(k))*t27
-        r3z(k) = (zi-zj(k))*t27
-      else
-        e(k) = 0.0_wp
-        r3x(k) = 0.0_wp
-        r3y(k) = 0.0_wp
-        r3z(k) = 0.0_wp
-      end if
-    end do
-  end subroutine rep_row_dense
-
-  subroutine es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,eeq,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc)
-!> EEQ pair terms of atom i (coordinates xi, yi, zi, charge qi) with its partners
-!> j = 1..m, as in the pair loop this replaces: dd = (2*gam*exp(-gam**2*r2)/(sqrtpi*r2)
-!> - erf/(rab*r2))*qi*qj and r3 = (r_i-r_j)*dd, with eeq(1,j) = gam, eeq(2,j) = erf(gam*rab).
-!> r3 is subtracted from the per-component gradients gsx, gsy, gsz of the partners;
-!> gacc returns its sum over j (in the order of j) for atom i. ex, r3x, r3y, r3z
-!> are work arrays. The exponentials are evaluated between two loops that vectorize,
-!> by gfnff_vexp: the values of the scalar exp, i.e. those of the pair loop.
-    implicit none
-    integer,intent(in) :: m
-    real(wp),intent(in) :: xi,yi,zi,qi
-    real(wp),intent(in) :: xj(m),yj(m),zj(m),qj(m),r2(m),rab(m),eeq(2,m)
-    real(wp),intent(inout) :: ex(m),r3x(m),r3y(m),r3z(m)
-    real(wp),intent(inout) :: gsx(m),gsy(m),gsz(m)
-    real(wp),intent(out) :: gacc(3)
-    integer :: j
-    real(wp) :: dd
-
-    !> The exponent is limited to -100: from gam**2*r2 = 42.25 on the first term of dd
-    !> is less than half a unit in the last place of the second (their ratio is
-    !> 2*gam*rab*exp(-gam**2*r2)/sqrtpi with erf = 1), so dd is the same for any
-    !> smaller value of the exponential. Without the limit that value is a subnormal
-    !> number or zero from gam**2*r2 = 708 on (slow to compute with).
-    !$omp simd
-    do j = 1,m
-      ex(j) = max(-eeq(1,j)**2*r2(j),-100.0_wp)
-    end do
-#ifdef WITH_VECMATH
-    !$omp simd
-    do j = 1,m
-      ex(j) = exp(ex(j))
-    end do
-#else
-    call gfnff_vexp(m,ex)
-#endif
-    !$omp simd private(dd)
-    do j = 1,m
-      dd = (2.0d0*eeq(1,j)*ex(j) &
-         & /(sqrtpi*r2(j))-eeq(2,j)/(rab(j)*r2(j)))*qi*qj(j)
-      r3x(j) = (xi-xj(j))*dd
-      r3y(j) = (yi-yj(j))*dd
-      r3z(j) = (zi-zj(j))*dd
-      gsx(j) = gsx(j)-r3x(j)
-      gsy(j) = gsy(j)-r3y(j)
-      gsz(j) = gsz(j)-r3z(j)
-    end do
-    gacc = 0.0_wp
-    do j = 1,m
-      gacc(1) = gacc(1)+r3x(j)
-      gacc(2) = gacc(2)+r3y(j)
-      gacc(3) = gacc(3)+r3z(j)
-    end do
-  end subroutine es_row
-
   pure elemental function hbpow(x,a) result(y)
 !> x**a for the distance damping of the HB and XB terms. The exponent (hbalp) is 6 in
 !> GFN-FF, for which three multiplications replace the pow() call.
@@ -1805,6 +1670,7 @@ contains  !> MODULE PROCEDURES START HERE
     end do
   end subroutine gfnff_hbq_update
 
+!> subroutine for case 1: A...H...B
   subroutine abhgfnff_eg1(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
     implicit none
     type(TGFFData),intent(in) :: param
@@ -3406,79 +3272,6 @@ contains  !> MODULE PROCEDURES START HERE
 
     return
   end subroutine rbxgfnff_eg
-
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-! taken from D3 ATM code
-!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-
-  subroutine batmgfnff_eg(n,iat,jat,kat,at,xyz,q,sqrab,srab,energy,g,param)
-    implicit none
-    type(TGFFData),intent(in) :: param
-    integer,intent(in) :: iat,jat,kat,n,at(n)
-    real(wp),intent(in) :: xyz(3,n),q(n)
-    real(wp),intent(out) :: energy,g(3,3)
-    real(wp),intent(in) :: sqrab(n*(n+1)/2)   ! squared dist
-    real(wp),intent(in) :: srab(n*(n+1)/2)   ! dist
-
-    real(wp) :: r2ij,r2jk,r2ik,c9,mijk,imjk,ijmk,rijk3,ang,angr9,rav3
-    real(wp) :: rij(3),rik(3),rjk(3),drij,drik,drjk,dang,ff,fi,fj,fk,fqq
-    parameter(fqq=3.0d0)
-    integer linij,linik,linjk,lina,i,j
-    lina(i,j) = min(i,j)+max(i,j)*(max(i,j)-1)/2
-
-    fi = (1.d0-fqq*q(iat))
-    fi = min(max(fi,-4.0d0),4.0d0)
-    fj = (1.d0-fqq*q(jat))
-    fj = min(max(fj,-4.0d0),4.0d0)
-    fk = (1.d0-fqq*q(kat))
-    fk = min(max(fk,-4.0d0),4.0d0)
-!> charge term
-    ff = fi*fj*fk
-!> strength of interaction
-    c9 = ff*param%zb3atm(at(iat))*param%zb3atm(at(jat))*param%zb3atm(at(kat))
-    linij = lina(iat,jat)
-    linik = lina(iat,kat)
-    linjk = lina(jat,kat)
-    r2ij = sqrab(linij)
-    r2jk = sqrab(linjk)
-    r2ik = sqrab(linik)
-    mijk = -r2ij+r2jk+r2ik
-    imjk = r2ij-r2jk+r2ik
-    ijmk = r2ij+r2jk-r2ik
-    rijk3 = r2ij*r2jk*r2ik
-    rav3 = rijk3**1.5 ! R^9
-    ang = 0.375d0*ijmk*imjk*mijk/rijk3
-    angr9 = (ang+1.0d0)/rav3
-    energy = c9*angr9 ! energy
-
-!> derivatives of each part w.r.t. r_ij,jk,ik
-    dang = -0.375d0*(r2ij**3+r2ij**2*(r2jk+r2ik) &
-&             +r2ij*(3.0d0*r2jk**2+2.0*r2jk*r2ik+3.0*r2ik**2) &
-&             -5.0*(r2jk-r2ik)**2*(r2jk+r2ik)) &
-&             /(srab(linij)*rijk3*rav3)
-    drij = -dang*c9
-    dang = -0.375d0*(r2jk**3+r2jk**2*(r2ik+r2ij) &
-&             +r2jk*(3.0d0*r2ik**2+2.0*r2ik*r2ij+3.0*r2ij**2) &
-&             -5.0*(r2ik-r2ij)**2*(r2ik+r2ij)) &
-&             /(srab(linjk)*rijk3*rav3)
-    drjk = -dang*c9
-    dang = -0.375d0*(r2ik**3+r2ik**2*(r2jk+r2ij) &
-&             +r2ik*(3.0d0*r2jk**2+2.0*r2jk*r2ij+3.0*r2ij**2) &
-&             -5.0*(r2jk-r2ij)**2*(r2jk+r2ij)) &
-&             /(srab(linik)*rijk3*rav3)
-    drik = -dang*c9
-
-    rij = xyz(:,jat)-xyz(:,iat)
-    rik = xyz(:,kat)-xyz(:,iat)
-    rjk = xyz(:,kat)-xyz(:,jat)
-    g(:,1) = drij*rij/srab(linij)
-    g(:,1) = g(:,1)+drik*rik/srab(linik)
-    g(:,2) = drjk*rjk/srab(linjk)
-    g(:,2) = g(:,2)-drij*rij/srab(linij)
-    g(:,3) = -drik*rik/srab(linik)
-    g(:,3) = g(:,3)-drjk*rjk/srab(linjk)
-
-  end subroutine batmgfnff_eg
 
 !========================================================================================!
 !> torsion term for rotation around triple bonded carbon
