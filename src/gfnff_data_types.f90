@@ -168,6 +168,10 @@ module gfnff_data_types
     !> hbq(2,i) as A or B, and the (topology) charges they were made from
     real(wp),allocatable :: hbq(:,:)
     real(wp),allocatable :: hbqref(:)
+    !> gammij = 1/sqrt(alp(i)+alp(j)) of the EEQ model for the pairs j < i (packed,
+    !> i*(i-1)/2+j), and the alp (topology) values it was made from
+    real(wp),allocatable :: eeqgam(:)
+    real(wp),allocatable :: eeqalp(:)
   end type TGFFNeighbourList
 
   interface new

@@ -23,11 +23,15 @@
 module gfnff_cn
   use iso_fortran_env,only:wp => real64
   use gfnff_data_types,only:TGFFData
+  use gfnff_vecmath,only:gfnff_vexp,gfnff_verf
   implicit none
   private
   public :: gfnff_dlogcoord
   public :: gfnff_logcn
   public :: gfnff_logcn_grad
+
+  !> pairs beyond r = rfar*r0 are left out of the CN gradient (see gfnff_logcn_grad)
+  real(wp),parameter :: rfar = 1.0_wp+sqrt(200.0_wp)/7.5_wp
 
 !========================================================================================!
 !========================================================================================!
@@ -182,11 +186,15 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_logcn(n,at,rab,logCN,dlogdcn,thr2,param)
+  subroutine gfnff_logcn(n,at,rab,logCN,dlogdcn,thr2,param,prow,pj,pr,pr0)
 !*****************************************************************
 !* logCN as in gfnff_dlogcoord and dlogdcn(b) = dlogCN(b)/dCN(b),
 !* without the derivatives with respect to the coordinates
 !* (gfnff_logcn_grad applies those).
+!* It also returns the pairs that gfnff_logcn_grad needs, found in
+!* the one pass over all pairs that is made here: the partners
+!* j < i of atom i are pj(prow(i)+1:prow(i+1)), with the distance
+!* in pr and r0 = rcov(i)+rcov(j) in pr0 (arrays of n*(n+1)/2).
 !*****************************************************************
     implicit none
     type(TGFFData),intent(in) :: param
@@ -196,28 +204,66 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(out) :: logCN(n)
     real(wp),intent(out) :: dlogdcn(n)
     real(wp),intent(in)  :: thr2
-    real(wp) :: cn(n)
-    integer  :: i,j,ii
-    real(wp) :: r,r0,dr,thr,erfCN
+    integer,intent(out) :: prow(n+1)
+    integer,intent(out) :: pj(n*(n+1)/2)
+    real(wp),intent(out) :: pr(n*(n+1)/2),pr0(n*(n+1)/2)
+    real(wp) :: cn(n),rc(n),we(n)
+    integer  :: jl(n)
+    integer  :: i,j,ii,k,m,np
+    real(wp) :: r,r0,rci,thr,erfCN
     real(wp),parameter :: kn = -7.5_wp
     cn = 0.0_wp
     thr = sqrt(thr2)
-    do i = 2,n
+    do i = 1,n
+      rc(i) = param%rcov(at(i))
+    end do
+    np = 0
+    do i = 1,n
+      prow(i) = np
       ii = i*(i-1)/2
+      rci = rc(i)
+      !> The pairs of the gradient: within the cutoff and within rfar*r0 (see there).
+      !> Every pair is written to the end of the list, which grows only if the pair
+      !> belongs to it: a loop without branches.
+      m = np
       do j = 1,i-1
         r = rab(ii+j)
-        if (r .gt. thr) cycle
-        r0 = (param%rcov(at(i))+param%rcov(at(j)))
-        dr = (r-r0)/r0
-        !> erf(x) is exactly -1 in double precision for x <= -5.93 (1+erf(x) is less
-        !> than half a unit in the last place of 1), so a pair adds exactly zero
-        !> beyond r = 1.8*r0, which is most pairs within the cutoff: no call there.
-        if (kn*dr .le. -6.0_wp) cycle
-        erfCN = 0.5_wp*(1.0_wp+erf(kn*dr))
+        r0 = rci+rc(j)
+        pj(m+1) = j
+        pr(m+1) = r
+        pr0(m+1) = r0
+        m = m+merge(1,0,r .le. min(thr,rfar*r0))
+      end do
+      !> CN: erf(x) is exactly -1 in double precision for x <= -5.93 (1+erf(x) is less
+      !> than half a unit in the last place of 1), so a pair adds exactly zero from
+      !> kn*dr = -5.93 on, i.e. beyond r = 1.79*r0, which is most pairs within the
+      !> cutoff. The pairs up to 1.81*r0 are taken from the list of the row (in the
+      !> same way), their error functions are evaluated together (gfnff_verf: the values
+      !> of the scalar erf) and the terms are added in the order of j: the same values
+      !> in the same order as in a loop over the pairs.
+      k = 0
+      do j = np+1,m
+        jl(k+1) = pj(j)
+        we(k+1) = kn*((pr(j)-pr0(j))/pr0(j))
+        k = k+merge(1,0,pr(j) .le. 1.81_wp*pr0(j))
+      end do
+      np = m
+      if (k .eq. 0) cycle
+#ifdef WITH_VECMATH
+      !$omp simd
+      do j = 1,k
+        we(j) = erf(we(j))
+      end do
+#else
+      call gfnff_verf(k,we)
+#endif
+      do j = 1,k
+        erfCN = 0.5_wp*(1.0_wp+we(j))
         cn(i) = cn(i)+erfCN
-        cn(j) = cn(j)+erfCN
+        cn(jl(j)) = cn(jl(j))+erfCN
       end do
     end do
+    prow(n+1) = np
     do i = 1,n
       dlogdcn(i) = exp(param%cnmax)/(exp(param%cnmax)+exp(cn(i)))
       logCN(i) = log(1+exp(param%cnmax))-log(1+exp(param%cnmax-cn(i)))
@@ -226,7 +272,7 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_logcn_grad(n,at,xyz,rab,dlogdcn,w,thr2,param,g)
+  subroutine gfnff_logcn_grad(n,xyz,dlogdcn,w,prow,pj,pr,pr0,g)
 !*****************************************************************
 !* g(:,m) = g(:,m) + sum_b w(b) * dlogCN(b)/dxyz(:,m)
 !* with the derivatives of gfnff_dlogcoord, dlogCN(:,m,b). With
@@ -236,51 +282,49 @@ contains  !> MODULE PROCEDURES START HERE
 !*   +-(w(i)*dlogdcn(i)+w(j)*dlogdcn(j))*derfCN/dr*(xyz(:,j)-xyz(:,i))/r
 !* to atoms j and i, so the 3*n*n derivatives are neither stored
 !* nor multiplied with w as a matrix.
+!* derfCN/dr has the factor exp(-kn**2*dr**2), dr = (r-r0)/r0,
+!* which is below exp(-200) = 1.4e-87 for r > rfar*r0. Such a term
+!* is some 70 orders of magnitude below the last bit of the
+!* gradient it would be added to (and the factor is a subnormal
+!* number or zero from r = 4.55*r0 on, i.e. slow to compute with):
+!* those pairs are left out. The pairs are those of the list of
+!* gfnff_logcn (prow, pj, pr, pr0).
 !*****************************************************************
     implicit none
-    type(TGFFData),intent(in) :: param
     integer,intent(in)  :: n
-    integer,intent(in)  :: at(n)
     real(wp),intent(in)  :: xyz(3,n)
-    real(wp),intent(in)  :: rab(n*(n+1)/2)
     real(wp),intent(in)  :: dlogdcn(n)
     real(wp),intent(in)  :: w(n)
-    real(wp),intent(in)  :: thr2
+    integer,intent(in)  :: prow(n+1)
+    integer,intent(in)  :: pj(n*(n+1)/2)
+    real(wp),intent(in)  :: pr(n*(n+1)/2),pr0(n*(n+1)/2)
     real(wp),intent(inout) :: g(3,n)
     real(wp) :: wl(n)
-    integer  :: i,j,ii,k,m
-    real(wp) :: r,thr,gacc(3),rci
-    integer  :: jl(n)
-    real(wp) :: wr(n),wr0(n),wf(n),wx(n),wy(n),wz(n),we(n),px(n),py(n),pz(n)
-    thr = sqrt(thr2)
+    integer  :: i,j,k,m,ioff
+    real(wp) :: gacc(3)
+    real(wp) :: wf(n),wx(n),wy(n),wz(n),we(n),px(n),py(n),pz(n)
     do i = 1,n
       wl(i) = w(i)*dlogdcn(i)
     end do
-    !> Row-wise: the partners j < i within the cutoff are collected, logcn_grad_row
-    !> computes their terms in loops without dependencies between iterations (the
-    !> exponentials in a scalar loop in between), and the terms are added in the order of
-    !> j: the same values in the same order as in a loop over the pairs.
+    !> Row-wise: logcn_grad_row computes the terms of atom i with its partners in
+    !> loops without dependencies between iterations (the exponentials by gfnff_vexp
+    !> in between), and the terms are added in the order of j: the same values in
+    !> the same order as in a loop over the pairs.
     do i = 2,n
-      ii = i*(i-1)/2
-      rci = param%rcov(at(i))
-      m = 0
-      do j = 1,i-1
-        r = rab(ii+j)
-        if (r .gt. thr) cycle
-        m = m+1
-        jl(m) = j
-        wr(m) = r
-        wr0(m) = (rci+param%rcov(at(j)))
-        wf(m) = wl(i)+wl(j)
-        wx(m) = xyz(1,j)
-        wy(m) = xyz(2,j)
-        wz(m) = xyz(3,j)
-      end do
+      ioff = prow(i)
+      m = prow(i+1)-ioff
       if (m .eq. 0) cycle
-      call logcn_grad_row(m,xyz(1,i),xyz(2,i),xyz(3,i),wx,wy,wz,wr,wr0,wf,we,px,py,pz)
+      do k = 1,m
+        j = pj(ioff+k)
+        wf(k) = wl(i)+wl(j)
+        wx(k) = xyz(1,j)
+        wy(k) = xyz(2,j)
+        wz(k) = xyz(3,j)
+      end do
+      call logcn_grad_row(m,xyz(1,i),xyz(2,i),xyz(3,i),wx,wy,wz,pr(ioff+1),pr0(ioff+1),wf,we,px,py,pz)
       gacc = 0.0_wp
       do k = 1,m
-        j = jl(k)
+        j = pj(ioff+k)
         g(1,j) = g(1,j)+px(k)
         g(2,j) = g(2,j)+py(k)
         g(3,j) = g(3,j)+pz(k)
@@ -299,11 +343,11 @@ contains  !> MODULE PROCEDURES START HERE
 !* Terms of gfnff_logcn_grad of atom i with m partners j:
 !*   p = f * derfCN/dr * (r_j - r_i)/r,
 !*   derfCN/dr = kn/sqrtpi*exp(-kn**2*dr**2)/r0, dr = (r-r0)/r0.
-!* ex is a work array. The exponentials are evaluated by the
-!* scalar exp in a loop of their own, so that the loops around
-!* it vectorize and the values stay those of a loop over pairs.
-!* With WITH_VECMATH that loop is vectorized as well (vector exp
-!* of the math library: the values differ in the last bits).
+!* ex is a work array. The exponentials are evaluated between
+!* two loops that vectorize, by gfnff_vexp: the values of the
+!* scalar exp, i.e. those of a loop over pairs. With WITH_VECMATH
+!* it is the vector exp of the math library instead (the values
+!* differ in the last bits).
 !*****************************************************************
     implicit none
     integer,intent(in) :: m
@@ -322,12 +366,12 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 #ifdef WITH_VECMATH
     !$omp simd
-#else
-    !GCC$ NOVECTOR
-#endif
     do k = 1,m
       ex(k) = exp(ex(k))
     end do
+#else
+    call gfnff_vexp(m,ex)
+#endif
     !$omp simd private(derivative)
     do k = 1,m
       derivative = kn/sqrtpi*ex(k)/r0(k)
