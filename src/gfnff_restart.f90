@@ -117,6 +117,8 @@ contains  !> MODULE PROCEDURES START HERE
              & topo%gameeq,topo%alpeeq,topo%alphanb,topo%qa, &
              & topo%xyze0,topo%zetac6,&
              & topo%qfrag,topo%hbbas,topo%hbaci
+          !> (the factors of zetac6 are not in the file: the dispersion term reads zetac6)
+          if (allocated(topo%zetaat)) deallocate (topo%zetaat)
         else
           if (verbose) &
             write (stdout,'("Dimension missmatch in restart file.",a)') source

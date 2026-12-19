@@ -115,32 +115,33 @@ module gfnff_vecmath
     end subroutine gfnff_k_rep_list
 
     !> EEQ pair terms of atom i with j = 1..m: r3 per partner, subtracted from gsx,
-    !> gsy, gsz of the partners. eeq(1,j) = gammij, eeq(2,j) = erf(gammij*rab).
-    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,eeq,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc) &
+    !> gsy, gsz of the partners. gam(j) = gammij, ef(j) = erf(gammij*rab).
+    subroutine gfnff_k_es_row(m,xi,yi,zi,qi,xj,yj,zj,qj,r2,rab,gam,ef,ex,r3x,r3y,r3z,gsx,gsy,gsz,gacc) &
        &       bind(C,name="gfnff_k_es_row")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),value :: xi,yi,zi,qi
-      real(c_double),intent(in) :: xj(*),yj(*),zj(*),qj(*),r2(*),rab(*),eeq(2,*)
+      real(c_double),intent(in) :: xj(*),yj(*),zj(*),qj(*),r2(*),rab(*),gam(*),ef(*)
       real(c_double),intent(inout) :: ex(*),r3x(*),r3y(*),r3z(*),gsx(*),gsy(*),gsz(*)
       real(c_double),intent(out) :: gacc(3)
     end subroutine gfnff_k_es_row
 
-    !> EEQ matrix elements of atom i with j = 1..m: eeq(1,j) = gam(j),
-    !> eeq(2,j) = erf(gam(j)*r(j)), acol(j) = eeq(2,j)/r(j).
-    subroutine gfnff_k_eeq_row(m,gam,r,eeq,acol) bind(C,name="gfnff_k_eeq_row")
+    !> EEQ matrix elements of atom i with j = 1..m: ef(j) = erf(gam(j)*r(j)),
+    !> acol(j) = ef(j)/r(j).
+    subroutine gfnff_k_eeq_row(m,gam,r,ef,acol) bind(C,name="gfnff_k_eeq_row")
       import :: c_int,c_double
       integer(c_int),value :: m
       real(c_double),intent(in) :: gam(*),r(*)
-      real(c_double),intent(inout) :: eeq(2,*),acol(*)
+      real(c_double),intent(inout) :: ef(*),acol(*)
     end subroutine gfnff_k_eeq_row
 
-    !> D3 pair terms of atom i with m partners (see d3_gradient).
-    subroutine gfnff_k_d3_row(m,xi,yi,zi,xj,yj,zj,tj,r03c,r04c,rrc,c6,dci,dcj,zeta,dispscale, &
+    !> D3 pair terms of atom i with m partners (see d3_gradient). The zeta factor of
+    !> the pair with partner k is zetai*zeta(k).
+    subroutine gfnff_k_d3_row(m,xi,yi,zi,xj,yj,zj,tj,r03c,r04c,rrc,c6,dci,dcj,zetai,zeta,dispscale, &
        &                      ev,di,dj,gx,gy,gz) bind(C,name="gfnff_k_d3_row")
       import :: c_int,c_double
       integer(c_int),value :: m
-      real(c_double),value :: xi,yi,zi,dispscale
+      real(c_double),value :: xi,yi,zi,zetai,dispscale
       real(c_double),intent(in) :: xj(*),yj(*),zj(*),r03c(*),r04c(*),rrc(*),c6(*),dci(*),dcj(*),zeta(*)
       integer(c_int),intent(in) :: tj(*)
       real(c_double),intent(inout) :: ev(*),di(*),dj(*),gx(*),gy(*),gz(*)
@@ -148,11 +149,11 @@ module gfnff_vecmath
 
     !> The same for the partners 1..m as they are stored, with the terms added to
     !> them: energies += ev, dEdcn -= dj, (gsx, gsy, gsz) -= (gx, gy, gz).
-    subroutine gfnff_k_d3_dense(m,xi,yi,zi,xj,yj,zj,tj,r03c,r04c,rrc,c6,dci,dcj,zeta,dispscale, &
+    subroutine gfnff_k_d3_dense(m,xi,yi,zi,xj,yj,zj,tj,r03c,r04c,rrc,c6,dci,dcj,zetai,zeta,dispscale, &
        &                        ev,di,dj,gx,gy,gz,energies,dEdcn,gsx,gsy,gsz) bind(C,name="gfnff_k_d3_dense")
       import :: c_int,c_double
       integer(c_int),value :: m
-      real(c_double),value :: xi,yi,zi,dispscale
+      real(c_double),value :: xi,yi,zi,zetai,dispscale
       real(c_double),intent(in) :: xj(*),yj(*),zj(*),r03c(*),r04c(*),rrc(*),c6(*),dci(*),dcj(*),zeta(*)
       integer(c_int),intent(in) :: tj(*)
       real(c_double),intent(inout) :: ev(*),di(*),dj(*),gx(*),gy(*),gz(*)

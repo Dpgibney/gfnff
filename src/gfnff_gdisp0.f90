@@ -276,12 +276,44 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
    !> derivative of the C6 w.r.t. the coordination number
    real(wp), intent(out), contiguous :: dc6ip(:), dc6jp(:) !> dc6(i,j)/dcn(i) and dc6(i,j)/dcn(j), same order
 
+   integer :: iat, ati, iel, ni
+   integer :: elof(118)
+   integer :: ioff
+   real(wp), allocatable :: u(:, :, :), ud(:, :, :)
+
+   call c6_reference_sums(dispm, nat, atoms, gwvec, gwdcn, elof, u, ud)
+
+   !> Row of atom iat: every element is the sum over the references of iat, from zero
+   !> in the order of iref (gfnff_k_c6_row).
+   do iat = 1, nat
+      ati = atoms(iat)
+      iel = elof(ati)
+      ni = dispm%nref(ati)
+      ioff = iat*(iat-1)/2
+      call gfnff_k_c6_row(iat, ni, gwvec(:, iat), gwdcn(:, iat), u(1, 1, iel), ud(1, 1, iel), nat, &
+         & c6p(ioff+1:ioff+iat), dc6ip(ioff+1:ioff+iat), dc6jp(ioff+1:ioff+iat))
+   end do
+end subroutine get_atomic_c6_d4
+!========================================================================================!
+
+!> The part of the C6 interpolation that does not depend on the pair: u and ud (see
+!> below), for get_atomic_c6_d4 and for d3_gradient, which computes the C6 of a row of
+!> pairs right before it uses them.
+subroutine c6_reference_sums(dispm, nat, atoms, gwvec, gwdcn, elof, u, ud)
+   type(TDispersionData), intent(in) :: dispm
+   integer, intent(in) :: nat
+   integer, intent(in) :: atoms(:)
+   real(wp), intent(in), contiguous :: gwvec(:, :)
+   real(wp), intent(in), contiguous :: gwdcn(:, :)
+   !> number of each element among those present (0: not present)
+   integer, intent(out) :: elof(118)
+   !> u(j, iref, iel) = sum_jref c6ref(iref, jref, Z(iel), Z_j) gw(jref, j), ud with dgw/dcn
+   real(wp), allocatable, intent(out) :: u(:, :, :), ud(:, :, :)
+
    integer :: iat, jat, ati, atj, iref, jref, nel, iel, ni, nj
    real(wp) :: g, gd
    real(wp) :: acc(size(gwvec, 1)), accd(size(gwvec, 1))
-   integer :: elof(118), elz(118)
-   integer :: ioff
-   real(wp), allocatable :: u(:, :, :), ud(:, :, :)
+   integer :: elz(118)
 
    !> c6(i,j) = sum_{iref,jref} gw(iref,i) c6ref(iref,jref,Z_i,Z_j) gw(jref,j). The inner
    !> sum over jref depends on atom j and on the element of atom i only, so it is done
@@ -326,22 +358,11 @@ subroutine get_atomic_c6_d4(dispm, nat, atoms, gwvec, gwdcn, c6p, dc6ip, dc6jp)
          end do
       end do
    end do
-
-   !> Row of atom iat: every element is the sum over the references of iat, from zero
-   !> in the order of iref (gfnff_k_c6_row).
-   do iat = 1, nat
-      ati = atoms(iat)
-      iel = elof(ati)
-      ni = dispm%nref(ati)
-      ioff = iat*(iat-1)/2
-      call gfnff_k_c6_row(iat, ni, gwvec(:, iat), gwdcn(:, iat), u(1, 1, iel), ud(1, 1, iel), nat, &
-         & c6p(ioff+1:ioff+iat), dc6ip(ioff+1:ioff+iat), dc6jp(ioff+1:ioff+iat))
-   end do
-end subroutine get_atomic_c6_d4
+end subroutine c6_reference_sums
 !========================================================================================!
 
 subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, &
-      & r4r2, weighting_factor, dispscale, cn, dEdcnsum, energy, gradient, rowptr)
+      & r4r2, weighting_factor, dispscale, cn, dEdcnsum, energy, gradient, rowptr, zeta_atom)
    use disp_dftd3param
    type(TDispersionData), intent(in) :: dispm
    integer, intent(in) :: nat
@@ -365,6 +386,10 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    !> optional: the caller states that the pair list is ordered by rows, pairs
    !> rowptr(iat)+1..rowptr(iat+1) belonging to atom iat with jat < iat ascending
    integer, intent(in), optional :: rowptr(:)
+   !> optional: one factor per atom with zeta_scale(ij) = zeta_atom(i)*zeta_atom(j) bit for
+   !> bit for every pair (the caller has checked that). The row-wise evaluation then forms
+   !> the products itself and does not read zeta_scale: 8 bytes per pair less per call.
+   real(wp), intent(in), optional :: zeta_atom(:)
 
    integer :: max_ref
    integer :: iat, jat, ati, atj, ij, img
@@ -386,19 +411,23 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    real(wp), allocatable :: ev(:), di(:), dj(:), gx(:), gy(:), gz(:)
    real(wp), allocatable :: gsx(:), gsy(:), gsz(:)
    real(wp), allocatable :: xb(:), yb(:), zb(:), c6b(:), dcib(:), dcjb(:), zetab(:)
+   !> C6 of one row of pairs (row-wise evaluation): reference sums, the row
+   integer :: elof(118), iel, ni
+   real(wp), allocatable :: u(:, :, :), ud(:, :, :), c6r(:), dcir(:), dcjr(:)
+   !> zeta of the pairs from one factor per atom (zeta_atom present)
+   logical :: zfac
+   real(wp) :: zi
+   real(wp), allocatable :: zat(:)
 
    max_ref = maxval(dispm%nref(at))
-   !> (gw and dgwdcn are set by weight_references_d4, the three pair arrays by
-   !> get_atomic_c6_d4, every element of them)
-   allocate(gw(max_ref, nat), dgwdcn(max_ref, nat), c6p(nat*(nat+1)/2), &
-      &     dc6ip(nat*(nat+1)/2), dc6jp(nat*(nat+1)/2))
+   !> (gw and dgwdcn are set by weight_references_d4, every element of them)
+   allocate(gw(max_ref, nat), dgwdcn(max_ref, nat))
    allocate(energies(nat), dEdcn(nat), source=0.0_wp)
 
    call weight_references_d4(dispm, nat, at, weighting_factor, cn, gw, dgwdcn)
 
    !gw = gw*zeta_scale
    !dgwdcn = dgwdcn*zeta_scale
-   call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6p, dc6ip, dc6jp)
 
    !> Is the pair list ordered by rows (iat ascending, jat < iat ascending within a row),
    !> as gfnff_eg builds it? Then rfirst/rcnt give the pairs of each row.
@@ -434,6 +463,18 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    end do
    end if
 
+   !> C6 and its derivatives of the pairs. Row-wise evaluation: only the sums over the
+   !> references that do not depend on the pair here; the C6 of the pairs of a row are
+   !> computed when the row is, into three arrays of the length of a row (the same
+   !> numbers as from get_atomic_c6_d4, which fills three arrays over all pairs: 3*8
+   !> bytes per pair that every energy call wrote and read again).
+   if (rowwise) then
+      call c6_reference_sums(dispm, nat, at, gw, dgwdcn, elof, u, ud)
+   else
+      allocate(c6p(nat*(nat+1)/2), dc6ip(nat*(nat+1)/2), dc6jp(nat*(nat+1)/2))
+      call get_atomic_c6_d4(dispm, nat, at, gw, dgwdcn, c6p, dc6ip, dc6jp)
+   end if
+
    if (rowwise) then
    !> Row-wise evaluation. For one atom iat the pair terms of all its partners jat are
    !> computed by a kernel (gfnff_kernels.c) in a loop without dependencies between
@@ -444,6 +485,9 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
    !> the result of a single thread is unchanged. A row that lacks some jat < iat (beyond
    !> the cutoff) is gathered into buffers first.
    allocate(xs(nat), ys(nat), zs(nat), ityp(nat), typz(nat))
+   zfac = present(zeta_atom)
+   allocate(zat(nat))
+   if (zfac) zat(:) = zeta_atom(1:nat)
    ntyp = 0
    do iat = 1, nat
       xs(iat) = xyz(1, iat)
@@ -474,11 +518,12 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
 
    !$omp parallel default(none) &
    !$omp reduction(+:energies, gradient, dEdcn) &
-   !$omp shared(nat, pairlist, zeta_scale, dispscale, c6p, dc6ip, dc6jp, rfirst, rcnt, &
-   !$omp&       xs, ys, zs, ityp, ntyp, r03t, r04t, rrt) &
+   !$omp shared(nat, at, dispm, gw, dgwdcn, u, ud, elof, pairlist, zeta_scale, dispscale, rfirst, rcnt, &
+   !$omp&       xs, ys, zs, ityp, ntyp, r03t, r04t, rrt, zfac, zat) &
    !$omp private(iat, jat, m, k, ioff, img, dense, eacc, dacc, gacc, ev, di, dj, gx, gy, gz, &
-   !$omp&        xb, yb, zb, c6b, dcib, dcjb, zetab, tb, jl, gsx, gsy, gsz)
+   !$omp&        xb, yb, zb, c6b, dcib, dcjb, zetab, tb, jl, gsx, gsy, gsz, ati, iel, ni, c6r, dcir, dcjr, zi)
    allocate(ev(nat), di(nat), dj(nat), gx(nat), gy(nat), gz(nat))
+   allocate(c6r(nat), dcir(nat), dcjr(nat))
    !> gradient of this thread, one array per component (added to gradient at the end)
    allocate(gsx(nat), gsy(nat), gsz(nat), source=0.0_wp)
    allocate(xb(nat), yb(nat), zb(nat), c6b(nat), dcib(nat), dcjb(nat), zetab(nat), tb(nat), jl(nat))
@@ -487,14 +532,29 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
       m = rcnt(iat)
       if (m == 0) cycle
       ioff = iat*(iat-1)/2
+      !> C6 of atom iat with jat = 1..iat: every element is the sum over the references
+      !> of iat, from zero in the order of iref (gfnff_k_c6_row)
+      ati = at(iat)
+      iel = elof(ati)
+      ni = dispm%nref(ati)
+      call gfnff_k_c6_row(iat, ni, gw(:, iat), dgwdcn(:, iat), u(1, 1, iel), ud(1, 1, iel), nat, &
+         & c6r, dcir, dcjr)
       dense = (m == iat-1)
       if (dense) then
          !> partners 1..iat-1: everything is contiguous already; the kernel adds
          !> the terms to the partners as well (independent updates)
-         call gfnff_k_d3_dense(m, xs(iat), ys(iat), zs(iat), xs, ys, zs, ityp, &
-            & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
-            & c6p(ioff+1), dc6ip(ioff+1), dc6jp(ioff+1), zeta_scale(ioff+1:ioff+m), dispscale, &
-            & ev, di, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
+         !> zeta of a pair: the product of the two factors, or the stored product times one
+         if (zfac) then
+            call gfnff_k_d3_dense(m, xs(iat), ys(iat), zs(iat), xs, ys, zs, ityp, &
+               & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
+               & c6r, dcir, dcjr, zat(iat), zat, dispscale, &
+               & ev, di, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
+         else
+            call gfnff_k_d3_dense(m, xs(iat), ys(iat), zs(iat), xs, ys, zs, ityp, &
+               & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
+               & c6r, dcir, dcjr, 1.0_wp, zeta_scale(ioff+1:ioff+m), dispscale, &
+               & ev, di, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
+         end if
       else
          img = rfirst(iat)-1
          do k = 1, m
@@ -504,14 +564,23 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
             yb(k) = ys(jat)
             zb(k) = zs(jat)
             tb(k) = ityp(jat)
-            c6b(k) = c6p(ioff+jat)
-            dcib(k) = dc6ip(ioff+jat)
-            dcjb(k) = dc6jp(ioff+jat)
-            zetab(k) = zeta_scale(ioff+jat)
+            c6b(k) = c6r(jat)
+            dcib(k) = dcir(jat)
+            dcjb(k) = dcjr(jat)
+            if (zfac) then
+               zetab(k) = zat(jat)
+            else
+               zetab(k) = zeta_scale(ioff+jat)
+            end if
          end do
+         if (zfac) then
+            zi = zat(iat)
+         else
+            zi = 1.0_wp
+         end if
          call gfnff_k_d3_row(m, xs(iat), ys(iat), zs(iat), xb, yb, zb, tb, &
             & r03t(1, ityp(iat)), r04t(1, ityp(iat)), rrt(1, ityp(iat)), &
-            & c6b, dcib, dcjb, zetab, dispscale, ev, di, dj, gx, gy, gz)
+            & c6b, dcib, dcjb, zi, zetab, dispscale, ev, di, dj, gx, gy, gz)
          !> partners: independent updates
          do k = 1, m
             jat = jl(k)
@@ -546,6 +615,7 @@ subroutine d3_gradient(dispm, nat, at, xyz, npair, pairlist, zeta_scale, radii, 
       gradient(3, iat) = gradient(3, iat) + gsz(iat)
    end do
    deallocate(ev, di, dj, gx, gy, gz, xb, yb, zb, c6b, dcib, dcjb, zetab, tb, jl, gsx, gsy, gsz)
+   deallocate(c6r, dcir, dcjr)
    !$omp end parallel
 
    else

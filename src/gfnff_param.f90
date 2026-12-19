@@ -683,6 +683,7 @@ contains  !> MODULE PROCEDURES BEGIN HERE
     if (allocated(topo%alpeeq)) deallocate (topo%alpeeq)
     if (allocated(topo%qa)) deallocate (topo%qa)
     if (allocated(topo%zetac6)) deallocate (topo%zetac6)
+    if (allocated(topo%zetaat)) deallocate (topo%zetaat)
     if (allocated(topo%xyze0)) deallocate (topo%xyze0)
     if (allocated(topo%b3list)) deallocate (topo%b3list)
     if (allocated(topo%fraglist)) deallocate (topo%fraglist)

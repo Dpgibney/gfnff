@@ -130,6 +130,10 @@ module gfnff_data_types
     real(wp),allocatable :: qa(:)      ! estimated atomic charges (fixed and obtained from topology EEQ)
     real(wp),allocatable :: xyze0(:,:) ! atom xyz, starting geom. (for Efield energy)
     real(wp),allocatable :: zetac6(:)  ! D4 scaling factor product
+    !> one factor per atom, allocated only if zetac6(ij) equals zetaat(i)*zetaat(j) bit for
+    !> bit for every pair (checked where zetac6 is set): the dispersion routine then takes
+    !> the factors and does not read the array over all pairs
+    real(wp),allocatable :: zetaat(:)
     real(wp),allocatable :: qfrag(:)   ! fragment charge (for EEQ)
     real(wp),allocatable :: hbbas(:)   ! HB donor atom basicity
     real(wp),allocatable :: hbaci(:)   ! HB acceptor atom acidity

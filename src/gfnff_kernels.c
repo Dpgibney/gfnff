@@ -262,7 +262,7 @@ rep_list_body (int m, double xi, double yi, double zi, double zi_rep,
 /* ------------------------------------------------------------------------- */
 /* EEQ pair terms of atom i (charge qi) with j = 0..m-1:
    dd = (2*gam*exp(-gam**2*r2)/(sqrtpi*r2) - erf/(rab*r2))*qi*qj and
-   r3 = (r_i-r_j)*dd, with eeq[2j] = gam and eeq[2j+1] = erf(gam*rab).  r3 is
+   r3 = (r_i-r_j)*dd, with ef[j] = erf(gam[j]*rab[j]).  r3 is
    subtracted from the gradients of the partners.  The exponent is limited to
    -100: from gam**2*r2 = 42.25 on the first term of dd is less than half a
    unit in the last place of the second, so dd is the same for any smaller
@@ -273,7 +273,7 @@ static const double k_sqrtpi = 1.77245385091;
 
 #define ES_PAIR(j)                                                            \
   {                                                                           \
-    double g = eeq[2 * (j)], erfv = eeq[2 * (j) + 1];                         \
+    double g = gam[j], erfv = ef[j];                                          \
     double dd = ((((2.0 * g) * ex[j]) / (k_sqrtpi * r2[j])                    \
                   - erfv / (rab[j] * r2[j]))                                  \
                  * qi)                                                        \
@@ -291,13 +291,13 @@ static const double k_sqrtpi = 1.77245385091;
 
 ALWAYS_INLINE void
 es_row_body (int m, double xi, double yi, double zi, double qi, cdp xj,
-             cdp yj, cdp zj, cdp qj, cdp r2, cdp rab, cdp eeq, dp ex, dp r3x,
-             dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp gacc)
+             cdp yj, cdp zj, cdp qj, cdp r2, cdp rab, cdp gam, cdp ef, dp ex,
+             dp r3x, dp r3y, dp r3z, dp gsx, dp gsy, dp gsz, dp gacc)
 {
   SIMD_LOOP
   for (int j = 0; j < m; j++)
     {
-      double g = eeq[2 * j];
+      double g = gam[j];
       double v = -((g * g) * r2[j]);
       ex[j] = v > -100.0 ? v : -100.0;
     }
@@ -333,11 +333,11 @@ es_row_body (int m, double xi, double yi, double zi, double qi, cdp xj,
 }
 
 /* ------------------------------------------------------------------------- */
-/* EEQ matrix elements of atom i with j = 0..m-1: eeq[2j] = gam[j],
-   eeq[2j+1] = erf(gam[j]*r[j]) and acol[j] = eeq[2j+1]/r[j].  */
+/* EEQ matrix elements of atom i with j = 0..m-1: ef[j] = erf(gam[j]*r[j])
+   and acol[j] = ef[j]/r[j].  */
 
 ALWAYS_INLINE void
-eeq_row_body (int m, cdp gam, cdp r, dp eeq, dp acol)
+eeq_row_body (int m, cdp gam, cdp r, dp ef, dp acol)
 {
   SIMD_LOOP
   for (int j = 0; j < m; j++)
@@ -347,8 +347,7 @@ eeq_row_body (int m, cdp gam, cdp r, dp eeq, dp acol)
   for (int j = 0; j < m; j++)
     {
       double v = acol[j];
-      eeq[2 * j] = gam[j];
-      eeq[2 * j + 1] = v;
+      ef[j] = v;
       acol[j] = v / r[j];
     }
 }
@@ -357,7 +356,10 @@ eeq_row_body (int m, cdp gam, cdp r, dp eeq, dp acol)
 /* D3 pair terms of atom i with m partners j: ev = dE, gx, gy, gz = dG,
    di = dc6i*disp, dj = dc6j*disp per pair.  tj is the element type of each
    partner (counted from 1); r03c, r04c and rrc hold r0**3, r0**4 and
-   2*r4r2ij for the type of atom i and each partner type.  */
+   2*r4r2ij for the type of atom i and each partner type.  The zeta factor of
+   a pair is zetai*zeta[k]: the factors of the two atoms, or 1 and the stored
+   product (the product of two doubles is the same number wherever it is
+   formed, and 1*x is x).  */
 
 #define D3_PAIR                                                               \
   double rx = xi - xj[k], ry = yi - yj[k], rz = zi - zj[k];                   \
@@ -369,8 +371,9 @@ eeq_row_body (int m, cdp gam, cdp r, dp eeq, dp acol)
   double t8 = 1.0 / (r4 * r4 + r04c[t]);                                      \
   double d6 = -((6.0 * r4) * (t6 * t6));                                      \
   double d8 = -((8.0 * (r4 * r2)) * (t8 * t8));                               \
-  double disp = ((t6 + rr * t8) * zeta[k]) * dispscale;                       \
-  double ddisp = ((d6 + rr * d8) * zeta[k]) * dispscale;                      \
+  double zk = zetai * zeta[k];                                                \
+  double disp = ((t6 + rr * t8) * zk) * dispscale;                            \
+  double ddisp = ((d6 + rr * d8) * zk) * dispscale;                           \
   double cd = -(c6[k] * ddisp);                                               \
   double e_ = (-(c6[k] * disp)) * 0.5;                                        \
   double gx_ = cd * rx, gy_ = cd * ry, gz_ = cd * rz;                         \
@@ -385,8 +388,8 @@ eeq_row_body (int m, cdp gam, cdp r, dp eeq, dp acol)
 ALWAYS_INLINE void
 d3_row_body (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj,
              cip tj, cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj,
-             cdp zeta, double dispscale, dp ev, dp di, dp dj, dp gx, dp gy,
-             dp gz)
+             double zetai, cdp zeta, double dispscale, dp ev, dp di, dp dj,
+             dp gx, dp gy, dp gz)
 {
   SIMD_LOOP
   for (int k = 0; k < m; k++)
@@ -401,8 +404,9 @@ d3_row_body (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj,
 ALWAYS_INLINE void
 d3_dense_body (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj,
                cip tj, cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj,
-               cdp zeta, double dispscale, dp ev, dp di, dp dj, dp gx, dp gy,
-               dp gz, dp energies, dp dEdcn, dp gsx, dp gsy, dp gsz)
+               double zetai, cdp zeta, double dispscale, dp ev, dp di, dp dj,
+               dp gx, dp gy, dp gz, dp energies, dp dEdcn, dp gsx, dp gsy,
+               dp gsz)
 {
   SIMD_LOOP
   for (int k = 0; k < m; k++)
@@ -1187,27 +1191,27 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
    r3y, r3z)
 #define P_ES                                                                  \
   (int m, double xi, double yi, double zi, double qi, cdp xj, cdp yj, cdp zj, \
-   cdp qj, cdp r2, cdp rab, cdp eeq, dp ex, dp r3x, dp r3y, dp r3z, dp gsx,   \
-   dp gsy, dp gsz, dp gacc)
+   cdp qj, cdp r2, cdp rab, cdp gam, cdp ef, dp ex, dp r3x, dp r3y, dp r3z,   \
+   dp gsx, dp gsy, dp gsz, dp gacc)
 #define A_ES                                                                  \
-  (m, xi, yi, zi, qi, xj, yj, zj, qj, r2, rab, eeq, ex, r3x, r3y, r3z, gsx,   \
-   gsy, gsz, gacc)
-#define P_EEQ (int m, cdp gam, cdp r, dp eeq, dp acol)
-#define A_EEQ (m, gam, r, eeq, acol)
+  (m, xi, yi, zi, qi, xj, yj, zj, qj, r2, rab, gam, ef, ex, r3x, r3y, r3z,    \
+   gsx, gsy, gsz, gacc)
+#define P_EEQ (int m, cdp gam, cdp r, dp ef, dp acol)
+#define A_EEQ (m, gam, r, ef, acol)
 #define P_D3                                                                  \
   (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj, cip tj,    \
-   cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj, cdp zeta,           \
-   double dispscale, dp ev, dp di, dp dj, dp gx, dp gy, dp gz)
+   cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj, double zetai,       \
+   cdp zeta, double dispscale, dp ev, dp di, dp dj, dp gx, dp gy, dp gz)
 #define A_D3                                                                  \
-  (m, xi, yi, zi, xj, yj, zj, tj, r03c, r04c, rrc, c6, dci, dcj, zeta,        \
+  (m, xi, yi, zi, xj, yj, zj, tj, r03c, r04c, rrc, c6, dci, dcj, zetai, zeta, \
    dispscale, ev, di, dj, gx, gy, gz)
 #define P_D3D                                                                 \
   (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj, cip tj,    \
-   cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj, cdp zeta,           \
-   double dispscale, dp ev, dp di, dp dj, dp gx, dp gy, dp gz, dp energies,   \
-   dp dEdcn, dp gsx, dp gsy, dp gsz)
+   cdp r03c, cdp r04c, cdp rrc, cdp c6, cdp dci, cdp dcj, double zetai,       \
+   cdp zeta, double dispscale, dp ev, dp di, dp dj, dp gx, dp gy, dp gz,      \
+   dp energies, dp dEdcn, dp gsx, dp gsy, dp gsz)
 #define A_D3D                                                                 \
-  (m, xi, yi, zi, xj, yj, zj, tj, r03c, r04c, rrc, c6, dci, dcj, zeta,        \
+  (m, xi, yi, zi, xj, yj, zj, tj, r03c, r04c, rrc, c6, dci, dcj, zetai, zeta, \
    dispscale, ev, di, dj, gx, gy, gz, energies, dEdcn, gsx, gsy, gsz)
 #define P_C6                                                                  \
   (int m, int nr, cdp gw, cdp dgw, cdp u, cdp ud, int ld, dp c6, dp dci,      \

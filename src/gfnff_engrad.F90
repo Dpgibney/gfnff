@@ -140,7 +140,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) ::  rn,dr,g3tmp(3,3),g4tmp(3,4)
     real(wp) :: rij,gacc(3)
 
-    real(wp),allocatable :: rab0(:),dri0(:),drj0(:),eeqtmp(:,:)
+    real(wp),allocatable :: rab0(:),dri0(:),drj0(:),eeqtmp(:)
     !> cn: logCN; dlogdcn: dlogCN/dCN; wcn: dE/dlogCN summed over all terms that
     !> depend on logCN (dispersion, EEQ, bond lengths), turned into a gradient by
     !> one call of gfnff_logcn_grad
@@ -196,7 +196,7 @@ contains  !> MODULE PROCEDURES START HERE
     gshift = 0.0d0
 
     allocate (sqrab(n*(n+1)/2),srab(n*(n+1)/2),qtmp(n),g5tmp(3,n), &
-   &         eeqtmp(2,n*(n+1)/2),d3list(2,n*(n+1)/2),cn(n),dlogdcn(n),wcn(n), &
+   &         eeqtmp(n*(n+1)/2),d3list(2,n*(n+1)/2),cn(n),dlogdcn(n),wcn(n), &
    &         hb_dhh(3,n),hb_cn(n))
     if (allocated(topo%bond_hb_B)) then
       allocate (hb_dbh(3,max(1,size(topo%bond_hb_B,1)),max(1,topo%bond_hb_nr)))
@@ -414,8 +414,15 @@ contains  !> MODULE PROCEDURES START HERE
 
 !      if (pr) call timer%measure(5,'D3')
     if (nd3 .gt. 0) then
-      call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
-         & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g,rowptr=d3row)
+      !> (zetaat: the factors of zetac6, if their products are zetac6 bit for bit)
+      if (allocated(topo%zetaat)) then
+        call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
+           & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g,rowptr=d3row, &
+           & zeta_atom=topo%zetaat)
+      else
+        call d3_gradient(topo%dispm,n,at,xyz,nd3,d3list,topo%zetac6, &
+           & param%d3r0,sqrtZr4r2,4.0d0,param%dispscale,cn,wcn,edisp,g,rowptr=d3row)
+      end if
     end if
     deallocate (d3list,d3row)
 !      if (pr) call timer%measure(5)
@@ -441,7 +448,7 @@ contains  !> MODULE PROCEDURES START HERE
       if (i .eq. 1) cycle
       k = i*(i-1)/2
       call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
-         &                eeqtmp(1,k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
+         &                nlist%eeqgam(k+1),eeqtmp(k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
       gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
       gsy(i) = gsy(i)+gacc(2)
       gsz(i) = gsz(i)+gacc(3)
@@ -1524,7 +1531,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(in)  :: cn(n)      !> CN
     real(wp),intent(out) :: q(n)       !> output charges
     real(wp),intent(out) :: es         !> ES energy
-    real(wp),intent(out) :: eeqtmp(2,n*(n+1)/2)   !> intermediates
+    real(wp),intent(out) :: eeqtmp(n*(n+1)/2)   !> erf(gammij*r) of the pairs, for the gradient
     type(TBorn),allocatable,intent(in) :: gbsa    !> solvation object
     integer,intent(out) :: io   !> return status
     real(wp),intent(in) :: gam(n*(n+1)/2)   !> gammij of the pairs, see gfnff_eeqgam_update
@@ -1590,7 +1597,7 @@ contains  !> MODULE PROCEDURES START HERE
       ii = i*(i-1)/2
       do j = 1,i-1
         ij = ii+j
-        tmp = eeqtmp(2,ij)
+        tmp = eeqtmp(ij)
         es = es+q(i)*q(j)*tmp/r(ij)
       end do
       es = es-q(i)*(topo%chieeq(i)+param%cnf(at(i))*sqrt(cn(i))) &
@@ -1626,9 +1633,9 @@ contains  !> MODULE PROCEDURES START HERE
           A(i,i) = tsqrt2pi/sqrt(topo%alpeeq(i))+topo%gameeq(i) ! J of i
           k = i*(i-1)/2
           if (i .gt. 1) then
-            !> row of atom i: gammij and erf(gammij*r)/r for all j < i (same values as
-            !> from a loop over the pairs)
-            call gfnff_k_eeq_row(i-1,gam(k+1),r(k+1),eeqtmp(1,k+1),A(1,i))
+            !> row of atom i: erf(gammij*r)/r for all j < i, with gammij from the
+            !> neighbour list (same values as from a loop over the pairs)
+            call gfnff_k_eeq_row(i-1,gam(k+1),r(k+1),eeqtmp(k+1),A(1,i))
             if (full) then
               do j = 1,i-1
                 A(i,j) = A(j,i)

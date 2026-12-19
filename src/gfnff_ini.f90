@@ -90,6 +90,7 @@ contains  !> MODULE PROCEDURES START HERE
     logical :: lring,picon,notpicon,bridge,sp3ij,ccij,success
     logical :: heavy,triple,piat,sp3kl,ex,cnij,frag_charges_known
     logical :: pr2
+    logical :: zetaok
 
     integer,allocatable :: btyp(:),imetal(:),nbm(:,:),nbf(:,:)
     integer,allocatable :: hyb(:),itag(:)
@@ -111,6 +112,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable:: Api(:,:),S(:,:),Pold(:,:),pibo(:),occ(:),eps(:)
     real(wp),allocatable:: pispop(:),pisea(:),pisip(:),apisave(:,:)
     real(sp),allocatable:: rabd(:,:)
+    real(wp),allocatable:: zetaat(:)  !> zeta of each atom (see zetac6)
 
     character(len=255) atmp
     integer  :: ich,err
@@ -738,11 +740,13 @@ contains  !> MODULE PROCEDURES START HERE
 ! non bonded pair exponents
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
+    allocate (zetaat(nat))
     do i = 1,nat
       ati = at(i)
       fn = 1.0d0+gen%nrepscal/(1.0d0+dble(topo%nb(20,i))**2)
       dum1 = param%repan(ati)*(1.d0+topo%qa(i)*gen%qrepscal)*fn ! a small but physically correct decrease of repulsion with q
       f1 = zeta(ati,topo%qa(i))
+      zetaat(i) = f1
       do j = 1,i-1
         atj = at(j)
         fn = 1.0d0+gen%nrepscal/(1.0d0+dble(topo%nb(20,j))**2)
@@ -762,6 +766,21 @@ contains  !> MODULE PROCEDURES START HERE
         topo%zetac6(ij) = f1*f2  ! D4 zeta scaling using qref=0
       end do
     end do
+    !> zetac6 is a product of one factor per atom. The factors are kept as well if their
+    !> products give every element of zetac6 bit for bit (they do, unless the compiler
+    !> evaluated zeta for an atom in two ways above): the dispersion term then needs
+    !> 8 bytes per atom instead of 8 bytes per pair in every energy call.
+    zetaok = .true.
+    do i = 1,nat
+      do j = 1,i-1
+        if (topo%zetac6(lin(j,i)) .ne. zetaat(i)*zetaat(j)) zetaok = .false.
+      end do
+    end do
+    if (allocated(topo%zetaat)) deallocate (topo%zetaat)
+    if (zetaok) then
+      allocate (topo%zetaat(nat))
+      topo%zetaat(:) = zetaat(:)
+    end if
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 ! make list of HB donor bascity
