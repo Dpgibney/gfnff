@@ -58,6 +58,9 @@ module gfnff_engrad_module
 
   real(wp),private,parameter :: pi = 3.1415926535897932385_wp
   real(wp),private,parameter :: sqrtpi = 1.77245385091_wp
+  !> length of the small local arrays of the HB routines: the neighbours of an atom
+  !> (topo%nb has 20 rows, the last one holds their number)
+  integer,private,parameter :: hbmxnb = 20
 
 !========================================================================================!
 !========================================================================================!
@@ -164,6 +167,7 @@ contains  !> MODULE PROCEDURES START HERE
     integer,allocatable :: cnrow(:),cnj(:)
     real(wp),allocatable :: cnr(:),cnr0(:)
     real(wp),allocatable :: g5tmp(:,:)
+    real(wp),allocatable :: hbga(:,:),hbgt(:,:) !> work space of abhgfnff_eg3
     integer,allocatable :: d3list(:,:),d3row(:)
     integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
     !type(tb_timer) :: timer
@@ -760,9 +764,10 @@ contains  !> MODULE PROCEDURES START HERE
       !> H, C = nb(1,k) and the neighbours of C, so only those entries are added to g
       !> and reset.
       g5tmp = 0.0_wp
+      allocate (hbga(3,n),hbgt(3,n))
       !$omp parallel do default(none) reduction(+:ehb, g) &
       !$omp shared(topo, nlist, param, n, at, xyz, sqrab, srab) &
-      !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch) firstprivate(g5tmp)
+      !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch, hbga, hbgt) firstprivate(g5tmp)
       do i = 1,nlist%nhb2
         j = nlist%hblist2(1,i)
         k = nlist%hblist2(2,i)
@@ -771,7 +776,7 @@ contains  !> MODULE PROCEDURES START HERE
         if (at(k) .eq. 8.and.topo%nb(20,k) .eq. 1.and. &
            & (at(topo%nb(1,k)) .eq. 6.or.at(topo%nb(1,k)) .eq. 7)) then
           call abhgfnff_eg3(n,j,k,l,at,xyz,nlist%hbq,sqrab,srab, &
-             & etmp,g5tmp,param,topo)
+             & etmp,g5tmp,param,topo,hbga,hbgt)
           !> touched: A, B, H, C = nb(1,B) and the neighbours of C
           hbtouch(1:4) = [j,k,l,topo%nb(1,k)]
           nhbt = 4+topo%nb(20,topo%nb(1,k))
@@ -803,6 +808,7 @@ contains  !> MODULE PROCEDURES START HERE
         ehb = ehb+etmp
       end do
       !$omp end parallel do
+      deallocate (hbga,hbgt)
     end if
 
 !!!!!!!!!!!!!!!!!!
@@ -1912,19 +1918,19 @@ contains  !> MODULE PROCEDURES START HERE
 
     real(wp) :: outl,dampl,damps,rdamp,damp
     real(wp) :: ddamp,rabdamp,rbhdamp
-    real(wp) :: ratio1,ratio2,ratio2_nb(topo%nb(20,B)),ratio3
+    real(wp) :: ratio1,ratio2,ratio2_nb(hbmxnb),ratio3
     real(wp) :: xm,ym,zm
     real(wp) :: rab,rah,rbh,rab2,rah2,rbh2,rah4,rbh4
-    real(wp) :: ranb(topo%nb(20,B)),ranb2(topo%nb(20,B)),rbnb(topo%nb(20,B)),rbnb2(topo%nb(20,B))
+    real(wp) :: ranb(hbmxnb),ranb2(hbmxnb),rbnb(hbmxnb),rbnb2(hbmxnb)
     real(wp) :: drah(3),drbh(3),drab(3),drm(3)
-    real(wp) :: dranb(3,topo%nb(20,B)),drbnb(3,topo%nb(20,B))
+    real(wp) :: dranb(3,hbmxnb),drbnb(3,hbmxnb)
     real(wp) :: dg(3),dga(3),dgb(3),dgh(3),dgnb(3)
-    real(wp) :: ga(3),gb(3),gh(3),gnb(3,topo%nb(20,B))
+    real(wp) :: ga(3),gb(3),gh(3),gnb(3,hbmxnb)
     real(wp) :: denom,ratio,qhoutl,radab
-    real(wp) :: gi,gi_nb(topo%nb(20,B))
-    real(wp) :: tmp1,tmp2(topo%nb(20,B))
-    real(wp) :: rahprbh,ranbprbnb(topo%nb(20,B))
-    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_nb(topo%nb(20,B))
+    real(wp) :: gi,gi_nb(hbmxnb)
+    real(wp) :: tmp1,tmp2(hbmxnb)
+    real(wp) :: rahprbh,ranbprbnb(hbmxnb)
+    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_nb(hbmxnb)
     real(wp) :: eabh
     real(wp) :: aterm,dterm,nbterm
     real(wp) :: qa,qb,qh
@@ -1932,9 +1938,9 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) :: gqa,gqb,gqh
     real(wp) :: shortcut
     real(wp) :: const
-    real(wp) :: outl_nb(topo%nb(20,B)),outl_nb_tot
+    real(wp) :: outl_nb(hbmxnb),outl_nb_tot
     real(wp) :: hbnbcut_save
-    logical mask_nb(topo%nb(20,B))
+    logical mask_nb(hbmxnb)
 
 !     proportion between Rbh und Rab distance dependencies
     real(wp) :: p_bh
@@ -2002,7 +2008,7 @@ contains  !> MODULE PROCEDURES START HERE
       ratio2_nb(i) = exp(-expo_nb(i))**(1.0)
       outl_nb(i) = (2.d0/(1.d0+ratio2_nb(i)))-1.0d0
     end do
-    outl_nb_tot = product(outl_nb)
+    outl_nb_tot = product(outl_nb(1:nbb))
 
 !     long damping
     ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
@@ -2084,7 +2090,7 @@ contains  !> MODULE PROCEDURES START HERE
     mask_nb = .true.
     do i = 1,nbb
       mask_nb(i) = .false.
-      tmp2(i) = 2.d0*nbterm*product(outl_nb,mask_nb)*ratio2_nb(i)*expo_nb(i)/&
+      tmp2(i) = 2.d0*nbterm*product(outl_nb(1:nbb),mask_nb(1:nbb))*ratio2_nb(i)*expo_nb(i)/&
                & (1+ratio2_nb(i))**2/(ranbprbnb(i)-rab)
       gi_nb(i) = -tmp2(i)*ranbprbnb(i)/rab2
       dg(1:3) = gi_nb(i)*drab(1:3)
@@ -2137,19 +2143,19 @@ contains  !> MODULE PROCEDURES START HERE
 
     real(wp) :: outl,dampl,damps,rdamp,damp
     real(wp) :: ddamp,rabdamp,rbhdamp
-    real(wp) :: ratio1,ratio2,ratio2_lp,ratio2_nb(topo%nb(20,B)),ratio3
+    real(wp) :: ratio1,ratio2,ratio2_lp,ratio2_nb(hbmxnb),ratio3
     real(wp) :: xm,ym,zm
     real(wp) :: rab,rah,rbh,rab2,rah2,rbh2,rah4,rbh4
-    real(wp) :: ranb(topo%nb(20,B)),ranb2(topo%nb(20,B)),rbnb(topo%nb(20,B)),rbnb2(topo%nb(20,B))
+    real(wp) :: ranb(hbmxnb),ranb2(hbmxnb),rbnb(hbmxnb),rbnb2(hbmxnb)
     real(wp) :: drah(3),drbh(3),drab(3),drm(3),dralp(3),drblp(3)
-    real(wp) :: dranb(3,topo%nb(20,B)),drbnb(3,topo%nb(20,B))
+    real(wp) :: dranb(3,hbmxnb),drbnb(3,hbmxnb)
     real(wp) :: dg(3),dga(3),dgb(3),dgh(3),dgnb(3)
-    real(wp) :: ga(3),gb(3),gh(3),gnb(3,topo%nb(20,B)),gnb_lp(3),glp(3)
+    real(wp) :: ga(3),gb(3),gh(3),gnb(3,hbmxnb),gnb_lp(3),glp(3)
     real(wp) :: denom,ratio,qhoutl,radab
-    real(wp) :: gi,gi_nb(topo%nb(20,B))
-    real(wp) :: tmp1,tmp2(topo%nb(20,B)),tmp3
-    real(wp) :: rahprbh,ranbprbnb(topo%nb(20,B))
-    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_lp,expo_nb(topo%nb(20,B))
+    real(wp) :: gi,gi_nb(hbmxnb)
+    real(wp) :: tmp1,tmp2(hbmxnb),tmp3
+    real(wp) :: rahprbh,ranbprbnb(hbmxnb)
+    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_lp,expo_nb(hbmxnb)
     real(wp) :: eabh
     real(wp) :: aterm,dterm,nbterm,lpterm
     real(wp) :: qa,qb,qh
@@ -2157,15 +2163,15 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp) :: gqa,gqb,gqh
     real(wp) :: shortcut
     real(wp) :: const
-    real(wp) :: outl_nb(topo%nb(20,B)),outl_nb_tot,outl_lp
+    real(wp) :: outl_nb(hbmxnb),outl_nb_tot,outl_lp
     real(wp) :: vector(3),vnorm
     real(wp) :: gii(3,3)
     real(wp) :: unit_vec(3)
-    real(wp) :: drnb(3,topo%nb(20,B))
+    real(wp) :: drnb(3,hbmxnb)
     real(wp) :: lp(3)   !> lonepair position
     real(wp) :: lp_dist !> distance parameter between B and lonepair
     real(wp) :: ralp,ralp2,rblp,rblp2,ralpprblp
-    logical mask_nb(topo%nb(20,B))
+    logical mask_nb(hbmxnb)
 
 !> proportion between Rbh und Rab distance dependencies
     real(wp) :: p_bh
@@ -2258,7 +2264,7 @@ contains  !> MODULE PROCEDURES START HERE
       ratio2_nb(i) = exp(-expo_nb(i))**(1.0)
       outl_nb(i) = (2.d0/(1.d0+ratio2_nb(i)))-1.0d0
     end do
-    outl_nb_tot = product(outl_nb)
+    outl_nb_tot = product(outl_nb(1:nbb))
 
 !> long range damping
     ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
@@ -2371,7 +2377,7 @@ contains  !> MODULE PROCEDURES START HERE
     mask_nb = .true.
     do i = 1,nbb
       mask_nb(i) = .false.
-      tmp2(i) = 2.d0*nbterm*product(outl_nb,mask_nb)*ratio2_nb(i)*expo_nb(i)/&
+      tmp2(i) = 2.d0*nbterm*product(outl_nb(1:nbb),mask_nb(1:nbb))*ratio2_nb(i)*expo_nb(i)/&
                & (1+ratio2_nb(i))**2/(ranbprbnb(i)-rab)
       gi_nb(i) = -tmp2(i)*ranbprbnb(i)/rab2
       dg(1:3) = gi_nb(i)*drab(1:3)
@@ -2414,45 +2420,46 @@ contains  !> MODULE PROCEDURES START HERE
 !> subroutine for case 3: A-H...B, B is 0=C including two in plane LPs at B
 !> this is the multiplicative version of incorporationg etors and ebend
 !> equal to abhgfnff_eg2_new multiplied by etors and eangl
-  subroutine abhgfnff_eg3(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo)
+  subroutine abhgfnff_eg3(n,A,B,H,at,xyz,q,sqrab,srab,energy,gdr,param,topo,gangl,gtors)
     implicit none
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     integer A,B,H,n,at(n)
     real(wp) :: xyz(3,n),energy,gdr(3,n)
+    real(wp) :: gangl(3,n),gtors(3,n)   !> work space (no values in or out)
     real(wp) :: q(2,n)   !> charge factors of H (1) and of A/B (2), see gfnff_hbq_update
     real(wp) :: sqrab(n*(n+1)/2)   ! squared dist
     real(wp) :: srab(n*(n+1)/2)    ! dist
 
     real(wp) :: outl,dampl,damps,rdamp,damp
     real(wp) :: ddamp,rabdamp,rbhdamp
-    real(wp) :: ratio1,ratio2,ratio2_nb(topo%nb(20,B)),ratio3
+    real(wp) :: ratio1,ratio2,ratio2_nb(hbmxnb),ratio3
     real(wp) :: xm,ym,zm
     real(wp) :: rab,rah,rbh,rab2,rah2,rbh2,rah4,rbh4
-    real(wp) :: ranb(topo%nb(20,B)),ranb2(topo%nb(20,B)),rbnb(topo%nb(20,B)),rbnb2(topo%nb(20,B))
+    real(wp) :: ranb(hbmxnb),ranb2(hbmxnb),rbnb(hbmxnb),rbnb2(hbmxnb)
     real(wp) :: drah(3),drbh(3),drab(3),drm(3)
-    real(wp) :: dranb(3,topo%nb(20,B)),drbnb(3,topo%nb(20,B))
+    real(wp) :: dranb(3,hbmxnb),drbnb(3,hbmxnb)
     real(wp) :: dg(3),dga(3),dgb(3),dgh(3),dgnb(3)
-    real(wp) :: ga(3),gb(3),gh(3),gnb(3,topo%nb(20,B))
+    real(wp) :: ga(3),gb(3),gh(3),gnb(3,hbmxnb)
     real(wp) :: phi,phi0,r0,t0,fc,tshift,bshift
-    real(wp) :: eangl,etors,gangl(3,n),gtors(3,n)
+    real(wp) :: eangl,etors
     real(wp) :: etmp(20),g3tmp(3,3),g4tmp(3,4,20)
     real(wp) :: ratio,qhoutl,radab
-    real(wp) :: gi,gi_nb(topo%nb(20,B))
-    real(wp) :: tmp1,tmp2(topo%nb(20,B))
-    real(wp) :: rahprbh,ranbprbnb(topo%nb(20,B))
-    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_nb(topo%nb(20,B))
+    real(wp) :: gi,gi_nb(hbmxnb)
+    real(wp) :: tmp1,tmp2(hbmxnb)
+    real(wp) :: rahprbh,ranbprbnb(hbmxnb)
+    real(wp) :: ex1a,ex2a,ex1b,ex2b,ex1h,ex2h,expo,expo_nb(hbmxnb)
     real(wp) :: eabh
     real(wp) :: aterm,dterm,nbterm,bterm,tterm
     real(wp) :: qa,qb,qh
     real(wp) :: ca(2),cb(2)
     real(wp) :: gqa,gqb,gqh
     real(wp) :: shortcut
-    real(wp) :: tlist(5,topo%nb(20,topo%nb(1,B)))
-    real(wp) :: vtors(2,topo%nb(20,topo%nb(1,B)))
+    real(wp) :: tlist(5,hbmxnb)
+    real(wp) :: vtors(2,hbmxnb)
     real(wp) :: const
-    real(wp) :: outl_nb(topo%nb(20,B)),outl_nb_tot
-    logical mask_nb(topo%nb(20,B)),t_mask(20)
+    real(wp) :: outl_nb(hbmxnb),outl_nb_tot
+    logical mask_nb(hbmxnb),t_mask(20)
 
 !> proportion between Rbh und Rab distance dependencies
     real(wp) :: p_bh
@@ -2551,7 +2558,7 @@ contains  !> MODULE PROCEDURES START HERE
       ratio2_nb(i) = exp(-expo_nb(i))
       outl_nb(i) = (2.d0/(1.d0+ratio2_nb(i)))-1.0d0
     end do
-    outl_nb_tot = product(outl_nb)
+    outl_nb_tot = product(outl_nb(1:nbb))
 
 !> long range damping
     ratio1 = hbpow(rab2/param%hblongcut,param%hbalp)
@@ -2593,7 +2600,6 @@ contains  !> MODULE PROCEDURES START HERE
       rn = tlist(5,i)
       phi0 = vtors(1,i)
       tshift = vtors(2,i)
-      phi = valijklff(n,xyz,ii,jj,kk,ll)
       call egtors_nci_mul(ii,jj,kk,ll,rn,phi0,tshift,n,at,xyz,etmp(i),g4tmp(:,:,i))
     end do
     etors = product(etmp(1:ntors))
@@ -2618,7 +2624,6 @@ contains  !> MODULE PROCEDURES START HERE
     phi0 = r0*pi/180.
     bshift = param%bend_hb
     fc = 1.0d0-bshift
-    call bangl(xyz,kk,jj,ll,phi)
     call egbend_nci_mul(jj,kk,ll,phi0,fc,n,at,xyz,eangl,g3tmp)
     gangl(1:3,jj) = gangl(1:3,jj)+g3tmp(1:3,1)
     gangl(1:3,kk) = gangl(1:3,kk)+g3tmp(1:3,2)
@@ -2691,7 +2696,7 @@ contains  !> MODULE PROCEDURES START HERE
     mask_nb = .true.
     do i = 1,nbb
       mask_nb(i) = .false.
-      tmp2(i) = 2.d0*nbterm*product(outl_nb,mask_nb)*ratio2_nb(i)*expo_nb(i)/&
+      tmp2(i) = 2.d0*nbterm*product(outl_nb(1:nbb),mask_nb(1:nbb))*ratio2_nb(i)*expo_nb(i)/&
                & (1+ratio2_nb(i))**2/(ranbprbnb(i)-rab)
       gi_nb(i) = -tmp2(i)*ranbprbnb(i)/rab2
       dg(1:3) = gi_nb(i)*drab(1:3)
