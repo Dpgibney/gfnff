@@ -26,12 +26,22 @@ srcs = []
 subdir('src')
 
 
+# The C files are kept out of link-time optimization (b_lto). Their code gains nothing
+# from it: the kernels are reached through pointers and are compiled for instruction
+# sets of their own. But their declarations of the math functions would be merged with
+# those of the Fortran files, which carry the vector variants of the C library; which
+# declaration wins depends on the order of the objects at link time, and with it
+# whether the compiler replaces exp() in Fortran loops by the vector variant (other
+# last bits) or, the other way round, in the C code.
+c_no_lto = meson.get_compiler('c').get_supported_arguments('-fno-lto')
+
 # Create library target
 gfnff_lib = library(
   meson.project_name(),
   sources: srcs,
   dependencies: exe_deps,
   include_directories: include_directories('include'),
+  c_args: c_no_lto,
 )
 
 # Export as dependency

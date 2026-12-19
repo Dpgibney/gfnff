@@ -77,6 +77,15 @@ add_library(
   "${PROJECT_NAME}-lib"
   "${srcs}"
 )
+# The C files are kept out of link-time optimization: their declarations of the math
+# functions must not be merged with those of the Fortran files (see meson.build).
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  foreach(src IN LISTS srcs)
+    if(src MATCHES "\\.c$")
+      set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "-fno-lto")
+    endif()
+  endforeach()
+endif()
 set_target_properties(
   "${PROJECT_NAME}-lib"
   PROPERTIES
