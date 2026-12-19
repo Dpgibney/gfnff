@@ -714,7 +714,13 @@ contains  !> MODULE PROCEDURES START HERE
 
     rmsd = sqrt(sum((xyz-nlist%hbrefgeo)**2))/dble(n)
 
-    if (rmsd .lt. 1.d-6.or.rmsd .gt. 0.3d0) then ! update list if first call or substantial move occured
+    !> update list if first call or substantial move occured - and if rmsd is not a
+    !> number (coordinates that are NaN or infinite). Without that a list that was just
+    !> allocated for such a geometry (gfnff_eg does so when gfnff_hbset0 counts more
+    !> terms than before, and it counts every pair whose distance is NaN) stayed as it
+    !> was allocated: its full length of entries with atom number 0, which the HB loops
+    !> then used as indices (writes in front of the gradient array).
+    if (.not.(rmsd .ge. 1.d-6.and.rmsd .le. 0.3d0)) then
 
       nlist%nhb1 = 0
       nlist%nhb2 = 0
