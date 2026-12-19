@@ -27,6 +27,7 @@ module gfnff_vecmath
   public :: gfnff_k_dist_row,gfnff_k_count_le,gfnff_k_rep_dense,gfnff_k_rep_list
   public :: gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_d3_row,gfnff_k_d3_dense
   public :: gfnff_k_c6_row,gfnff_k_cn_grad_row,gfnff_k_batm
+  public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
 
   interface
     !> x(i) = exp(x(i)) for i = 1..n, with the values of the scalar exp. Where the
@@ -186,6 +187,44 @@ module gfnff_vecmath
       real(c_double),intent(in) :: bin(ld,*)
       real(c_double),intent(inout) :: bout(ld,*)
     end subroutine gfnff_k_batm
+
+    !> Angle terms of n angles: alist holds the centre and the two end atoms of each,
+    !> vangl the equilibrium angle and the force constant, rcov the covalent radius of
+    !> every atom, atcut the damping parameter. Gradients are added to g and energies
+    !> to e in the order of the angles, with the values of egbend (see gfnff_kernels.c).
+    subroutine gfnff_k_bend(n,alist,vangl,xyz,rcov,atcut,pi,g,e) bind(C,name="gfnff_k_bend")
+      import :: c_int,c_double
+      integer(c_int),value :: n
+      integer(c_int),intent(in) :: alist(3,*)
+      real(c_double),intent(in) :: vangl(2,*),xyz(3,*),rcov(*)
+      real(c_double),value :: atcut,pi
+      real(c_double),intent(inout) :: g(3,*)
+      real(c_double),intent(inout) :: e
+    end subroutine gfnff_k_bend
+
+    !> The same for n torsion and out-of-plane terms: tlist holds the four atoms and
+    !> the kind of each, vtors the angle and the barrier; with the values of egtors.
+    subroutine gfnff_k_tors(n,tlist,vtors,xyz,rcov,atcut,pi,g,e) bind(C,name="gfnff_k_tors")
+      import :: c_int,c_double
+      integer(c_int),value :: n
+      integer(c_int),intent(in) :: tlist(5,*)
+      real(c_double),intent(in) :: vtors(2,*),xyz(3,*),rcov(*)
+      real(c_double),value :: atcut,pi
+      real(c_double),intent(inout) :: g(3,*)
+      real(c_double),intent(inout) :: e
+    end subroutine gfnff_k_tors
+
+    !> 1: angle and torsion terms by gfnff_k_bend and gfnff_k_tors, 0: by the loops
+    !> over terms (GFNFF_BONDED=fortran in the environment).
+    integer(c_int) function gfnff_k_bonded() bind(C,name="gfnff_k_bonded")
+      import :: c_int
+    end function gfnff_k_bonded
+
+    !> The number of terms gfnff_k_bend and gfnff_k_tors work on at a time (the block
+    !> length for a loop that distributes blocks of terms over threads).
+    integer(c_int) function gfnff_k_bonded_block() bind(C,name="gfnff_k_bonded_block")
+      import :: c_int
+    end function gfnff_k_bonded_block
   end interface
 
 end module gfnff_vecmath

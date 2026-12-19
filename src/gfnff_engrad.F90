@@ -29,7 +29,8 @@ module gfnff_engrad_module
   use gfnff_helpers
   use gfnff_math_wrapper
   use gfnff_vecmath,only:gfnff_k_dist_row,gfnff_k_count_le,gfnff_k_rep_dense,gfnff_k_rep_list, &
-     &                 gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_batm
+     &                 gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_batm,gfnff_k_bend,gfnff_k_tors, &
+     &                 gfnff_k_bonded,gfnff_k_bonded_block
   implicit none
   private
   public :: gfnff_eg,gfnff_results
@@ -154,6 +155,11 @@ contains  !> MODULE PROCEDURES START HERE
     integer,parameter :: b3blk = 128
     integer,allocatable :: jl(:)
     integer :: nrp,nin
+    !> angle and torsion terms by the kernels: covalent radius of every atom, terms per
+    !> call, whether the kernels are used
+    real(wp),allocatable :: rcat(:)
+    integer :: btblk
+    logical :: btkern
     !> pairs of the CN gradient (gfnff_logcn makes the list, gfnff_logcn_grad uses it)
     integer,allocatable :: cnrow(:),cnj(:)
     real(wp),allocatable :: cnr(:),cnr0(:)
@@ -551,21 +557,49 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!!!!!!
 
 !      if (pr) call timer%measure(8,'bend and torsion')
-    if (topo%nangl .gt. 0) then
-      !$omp parallel do default(none) reduction (+:eangl, g) &
-      !$omp shared(n, at, xyz, topo, param) &
-      !$omp private(m, j, i, k, etmp, g3tmp)
-      do m = 1,topo%nangl
-        j = topo%alist(1,m)
-        i = topo%alist(2,m)
-        k = topo%alist(3,m)
-        call egbend(m,j,i,k,n,at,xyz,etmp,g3tmp,param,topo)
-        g(1:3,j) = g(1:3,j)+g3tmp(1:3,1)
-        g(1:3,i) = g(1:3,i)+g3tmp(1:3,2)
-        g(1:3,k) = g(1:3,k)+g3tmp(1:3,3)
-        eangl = eangl+etmp
+    !> The angle and torsion terms are computed btblk terms at a time by the kernels
+    !> gfnff_k_bend and gfnff_k_tors (gfnff_kernels.c), which add gradients and
+    !> energies in the order of the terms with the values of egbend and egtors. The
+    !> loops over terms below them remain for comparisons (GFNFF_BONDED=fortran) and
+    !> for lists of another layout.
+    btkern = gfnff_k_bonded() .ne. 0
+    if (btkern.and.topo%nangl .gt. 0) btkern = size(topo%alist,1) .eq. 3.and.size(topo%vangl,1) .eq. 2
+    if (btkern.and.topo%ntors .gt. 0) btkern = size(topo%tlist,1) .eq. 5.and.size(topo%vtors,1) .eq. 2
+    if (btkern) then
+      btblk = gfnff_k_bonded_block()
+      allocate (rcat(n))
+      do i = 1,n
+        rcat(i) = param%rcov(at(i))
       end do
-      !$omp end parallel do
+    end if
+
+    if (topo%nangl .gt. 0) then
+      if (btkern) then
+        !$omp parallel do default(none) schedule(static) reduction (+:eangl, g) &
+        !$omp shared(xyz, topo, param, rcat, btblk) private(m, nin, nrp)
+        do m = 1,(topo%nangl+btblk-1)/btblk
+          nin = (m-1)*btblk               !> angles before this block
+          nrp = min(btblk,topo%nangl-nin) !> angles of this block
+          call gfnff_k_bend(nrp,topo%alist(1,nin+1),topo%vangl(1,nin+1),xyz,rcat, &
+             &              param%atcuta,pi,g,eangl)
+        end do
+        !$omp end parallel do
+      else
+        !$omp parallel do default(none) reduction (+:eangl, g) &
+        !$omp shared(n, at, xyz, topo, param) &
+        !$omp private(m, j, i, k, etmp, g3tmp)
+        do m = 1,topo%nangl
+          j = topo%alist(1,m)
+          i = topo%alist(2,m)
+          k = topo%alist(3,m)
+          call egbend(m,j,i,k,n,at,xyz,etmp,g3tmp,param,topo)
+          g(1:3,j) = g(1:3,j)+g3tmp(1:3,1)
+          g(1:3,i) = g(1:3,i)+g3tmp(1:3,2)
+          g(1:3,k) = g(1:3,k)+g3tmp(1:3,3)
+          eangl = eangl+etmp
+        end do
+        !$omp end parallel do
+      end if
     end if
 
 !!!!!!!!!!!!!!!!!!
@@ -573,23 +607,36 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!!!!!!!!!!!!!
 
     if (topo%ntors .gt. 0) then
-      !$omp parallel do default(none) reduction(+:etors, g) &
-      !$omp shared(param, topo, n, at, xyz) &
-      !$omp private(m, i, j, k, l, etmp, g4tmp)
-      do m = 1,topo%ntors
-        i = topo%tlist(1,m)
-        j = topo%tlist(2,m)
-        k = topo%tlist(3,m)
-        l = topo%tlist(4,m)
-        call egtors(m,i,j,k,l,n,at,xyz,etmp,g4tmp,param,topo)
-        g(1:3,i) = g(1:3,i)+g4tmp(1:3,1)
-        g(1:3,j) = g(1:3,j)+g4tmp(1:3,2)
-        g(1:3,k) = g(1:3,k)+g4tmp(1:3,3)
-        g(1:3,l) = g(1:3,l)+g4tmp(1:3,4)
-        etors = etors+etmp
-      end do
-      !$omp end parallel do
+      if (btkern) then
+        !$omp parallel do default(none) schedule(static) reduction(+:etors, g) &
+        !$omp shared(xyz, topo, param, rcat, btblk) private(m, nin, nrp)
+        do m = 1,(topo%ntors+btblk-1)/btblk
+          nin = (m-1)*btblk               !> terms before this block
+          nrp = min(btblk,topo%ntors-nin) !> terms of this block
+          call gfnff_k_tors(nrp,topo%tlist(1,nin+1),topo%vtors(1,nin+1),xyz,rcat, &
+             &              param%atcutt,pi,g,etors)
+        end do
+        !$omp end parallel do
+      else
+        !$omp parallel do default(none) reduction(+:etors, g) &
+        !$omp shared(param, topo, n, at, xyz) &
+        !$omp private(m, i, j, k, l, etmp, g4tmp)
+        do m = 1,topo%ntors
+          i = topo%tlist(1,m)
+          j = topo%tlist(2,m)
+          k = topo%tlist(3,m)
+          l = topo%tlist(4,m)
+          call egtors(m,i,j,k,l,n,at,xyz,etmp,g4tmp,param,topo)
+          g(1:3,i) = g(1:3,i)+g4tmp(1:3,1)
+          g(1:3,j) = g(1:3,j)+g4tmp(1:3,2)
+          g(1:3,k) = g(1:3,k)+g4tmp(1:3,3)
+          g(1:3,l) = g(1:3,l)+g4tmp(1:3,4)
+          etors = etors+etmp
+        end do
+        !$omp end parallel do
+      end if
     end if
+    if (allocated(rcat)) deallocate (rcat)
 !      if (pr) call timer%measure(8)
 
 
