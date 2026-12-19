@@ -119,6 +119,41 @@ module gfnff_math_wrapper
     end subroutine dsytrs
   end interface lapack_sytrs
 
+  !> DSYTRF and DSYTRS for the upper triangle and one right-hand side with the numbers
+  !> of the linked BLAS and LAPACK, bit for bit, in about half the time (gfnff_sytrf.c;
+  !> it says there when the library itself is called). See dsytrf_upper_wrap and
+  !> dsytrs_upper_wrap below.
+  interface
+    function gfnff_sytrf(n,a,lda,ipiv,info,lib) bind(C,name="gfnff_sytrf") result(again)
+      use iso_c_binding,only:c_int,c_double
+      integer(c_int),value :: n,lda,lib
+      real(c_double),intent(inout) :: a(lda,*)
+      integer(c_int),intent(inout) :: ipiv(*)
+      integer(c_int),intent(out) :: info
+      integer(c_int) :: again
+    end function gfnff_sytrf
+    subroutine gfnff_sytrs(n,a,lda,ipiv,b,info) bind(C,name="gfnff_sytrs")
+      use iso_c_binding,only:c_int,c_double
+      integer(c_int),value :: n,lda
+      real(c_double),intent(in) :: a(lda,*)
+      integer(c_int),intent(in) :: ipiv(*)
+      real(c_double),intent(inout) :: b(*)
+      integer(c_int),intent(out) :: info
+    end subroutine gfnff_sytrs
+    !> Which code they use: 1 = the library; else 100*(1 = AVX2, 2 = AVX-512) plus,
+    !> for the factorization, 10*(blocked part)+(unblocked part) and, for the solve,
+    !> one more number, each 0 = the library or 1, 2 = the arithmetic of the two
+    !> families of OpenBLAS kernels.
+    function gfnff_sytrf_kind() bind(C,name="gfnff_sytrf_kind") result(kind)
+      use iso_c_binding,only:c_int
+      integer(c_int) :: kind
+    end function gfnff_sytrf_kind
+    function gfnff_sytrs_kind() bind(C,name="gfnff_sytrs_kind") result(kind)
+      use iso_c_binding,only:c_int
+      integer(c_int) :: kind
+    end function gfnff_sytrs_kind
+  end interface
+
   interface lapack_sygvd
     module procedure ssygvd_wrap
     module procedure dsygvd_wrap
@@ -415,6 +450,42 @@ contains
       write (stderr,'("Factorisation of matrix failed ",a)') source
     end if
   end subroutine dsytrf_wrap
+
+!> DSYTRF for the upper triangle of the n by n matrix in amat (leading dimension lda)
+!> through gfnff_sytrf: the factors of dsytrf_wrap bit for bit. The result is .true. if
+!> that was not possible (numbers that are not finite in a large matrix). amat and ipiv
+!> are of no use then: the matrix has to be set up again and passed with lib = .true.,
+!> which calls DSYTRF itself.
+  function dsytrf_upper_wrap(n,amat,lda,ipiv,info,lib) result(again)
+    character(len=*),parameter :: source = 'lapack_sytrf'
+    integer,intent(in) :: n,lda
+    real(wp),intent(inout) :: amat(lda,*)
+    integer,intent(inout) :: ipiv(*)
+    integer,intent(out) :: info
+    logical,intent(in) :: lib
+    logical :: again
+    again = gfnff_sytrf(n,amat,lda,ipiv,info,merge(1,0,lib)) /= 0
+    if (again) then
+      info = 0
+    else if (info /= 0) then
+      write (stderr,'("Factorisation of matrix failed ",a)') source
+    end if
+  end function dsytrf_upper_wrap
+
+!> DSYTRS for these factors and one right-hand side through gfnff_sytrs: the solution
+!> of sytrs_wrap bit for bit.
+  subroutine dsytrs_upper_wrap(n,amat,lda,ipiv,bvec,info)
+    character(len=*),parameter :: source = 'lapack_sytrs'
+    integer,intent(in) :: n,lda
+    real(wp),intent(in) :: amat(lda,*)
+    integer,intent(in) :: ipiv(*)
+    real(wp),intent(inout) :: bvec(*)
+    integer,intent(out) :: info
+    call gfnff_sytrs(n,amat,lda,ipiv,bvec,info)
+    if (info /= 0) then
+      write (stderr,'("Solving linear system failed ",a)') source
+    end if
+  end subroutine dsytrs_upper_wrap
 
 !=======================================================================================!
 !> SYTRI computes the inverse of a real symmetric indefinite matrix
