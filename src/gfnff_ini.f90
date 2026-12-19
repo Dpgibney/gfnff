@@ -161,6 +161,8 @@ contains  !> MODULE PROCEDURES START HERE
     allocate (hyb(nat),source=0)
     allocate (topo%hyb(nat),source=0)
     allocate (topo%alphanb(nat*(nat+1)/2),source=0.0d0)
+    !> alphanb and bpair are made here: the shared tables are looked up again
+    topo%sh_tried = .false.
     allocate (rtmp(nat*(nat+1)/2),source=0.0d0)
     allocate (pbo(nat*(nat+1)/2),source=0.0d0)
     allocate (piadr(nat),source=0)

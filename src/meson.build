@@ -6,6 +6,7 @@ endif
 srcs += files(
    'gfnff_math_wrapper.f90',
    'gfnff_data_types.f90',
+   'gfnff_shared.f90',
    'gfnff_param.f90',
    'dftd3param.f90',
    'dftd4param.f90',

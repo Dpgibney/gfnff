@@ -697,10 +697,11 @@ contains  !> MODULE PROCEDURES START HERE
 
 !========================================================================================!
 
-  subroutine gfnff_hbset(n,at,xyz,sqrab,topo,nlist,hbthr1,hbthr2)
+  subroutine gfnff_hbset(n,at,xyz,sqrab,topo,bpair,nlist,hbthr1,hbthr2)
     use gfnff_param
     implicit none
     type(TGFFTopology),intent(in) :: topo
+    integer,intent(in) :: bpair(n*(n+1)/2)   !> topo%bpair or its shared copy, see gfnff_eg
     type(TGFFNeighbourList),intent(inout) :: nlist
     integer n
     integer at(n)
@@ -730,17 +731,17 @@ contains  !> MODULE PROCEDURES START HERE
         ij = j+i*(i-1)/2
         rab = sqrab(ij)
         if (rab .gt. hbthr1) cycle
-        ijnonbond = topo%bpair(ij) .ne. 1
+        ijnonbond = bpair(ij) .ne. 1
         do k = 1,topo%nathbH
           nh = topo%hbatHl(k)
           inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
           jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
-          if (topo%bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
+          if (bpair(inh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
             nlist%nhb2 = nlist%nhb2+1
             nlist%hblist2(1,nlist%nhb2) = i
             nlist%hblist2(2,nlist%nhb2) = j
             nlist%hblist2(3,nlist%nhb2) = nh
-          elseif (topo%bpair(jnh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
+          elseif (bpair(jnh) .eq. 1.and.ijnonbond) then ! exclude cases where A and B are bonded
             nlist%nhb2 = nlist%nhb2+1
             nlist%hblist2(1,nlist%nhb2) = j
             nlist%hblist2(2,nlist%nhb2) = i
@@ -1066,10 +1067,11 @@ contains  !> MODULE PROCEDURES START HERE
   end subroutine bond_hb_AHB_set0
 !========================================================================================!
 
-  subroutine gfnff_hbset0(n,at,xyz,sqrab,topo,nhb1,nhb2,nxb,hbthr1,hbthr2)
+  subroutine gfnff_hbset0(n,at,xyz,sqrab,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
     use gfnff_param
     implicit none
     type(TGFFTopology),intent(in) :: topo
+    integer,intent(in) :: bpair(n*(n+1)/2)   !> topo%bpair or its shared copy, see gfnff_eg
     integer,intent(out) :: nhb1
     integer,intent(out) :: nhb2
     integer,intent(out) :: nxb
@@ -1091,14 +1093,14 @@ contains  !> MODULE PROCEDURES START HERE
       ij = j+i*(i-1)/2
       rab = sqrab(ij)
       if (rab .gt. hbthr1) cycle
-      ijnonbond = topo%bpair(ij) .ne. 1
+      ijnonbond = bpair(ij) .ne. 1
       do k = 1,topo%nathbH
         nh = topo%hbatHl(k)
         inh = min(i,nh)+max(i,nh)*(max(i,nh)-1)/2   !> lin(i,nh), inlined
         jnh = min(j,nh)+max(j,nh)*(max(j,nh)-1)/2
-        if (topo%bpair(inh) .eq. 1.and.ijnonbond) then
+        if (bpair(inh) .eq. 1.and.ijnonbond) then
           nhb2 = nhb2+1
-        elseif (topo%bpair(jnh) .eq. 1.and.ijnonbond) then
+        elseif (bpair(jnh) .eq. 1.and.ijnonbond) then
           nhb2 = nhb2+1
         elseif (rab+sqrab(inh)+sqrab(jnh) .lt. hbthr2) then
           nhb1 = nhb1+1

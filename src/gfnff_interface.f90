@@ -19,6 +19,7 @@
 module gfnff_interface
   use iso_fortran_env,only:wp => real64,stdout => output_unit
   use gfnff_data_types
+  use gfnff_shared,only:gfnff_share_topology,gfnff_shared_current
   use gfnff_engrad_module
   use gfnff_gbsa
   use gfnff_param
@@ -102,9 +103,21 @@ contains  !> MODULE PROCEDURES START HERE
     gradient(:,:) = 0.0_wp
     io = 0
 
-    call gfnff_eg(pr,nat,dat%ichrg,at,xyz,dat%make_chrg,gradient,energy,   &
-    &             dat%res,dat%param,dat%topo,dat%nlist,dat%solvation, &
-    &             dat%update,dat%version,dat%accuracy,io)
+    !> the tables over all pairs that the energy routine only reads: made or looked up
+    !> once per topology, one copy for all topologies with the same values if possible
+    if (.not.gfnff_shared_current(nat,dat%topo)) call gfnff_share_topology(nat,dat%topo)
+
+    if (associated(dat%topo%sh_alphanb)) then
+      call gfnff_eg(pr,nat,dat%ichrg,at,xyz,dat%make_chrg,gradient,energy,   &
+      &             dat%res,dat%param,dat%topo,dat%nlist,dat%solvation, &
+      &             dat%update,dat%version,dat%accuracy,io, &
+      &             dat%topo%sh_alphanb,dat%topo%sh_bpair,dat%topo%sh_eeqgam)
+    else
+      call gfnff_eg(pr,nat,dat%ichrg,at,xyz,dat%make_chrg,gradient,energy,   &
+      &             dat%res,dat%param,dat%topo,dat%nlist,dat%solvation, &
+      &             dat%update,dat%version,dat%accuracy,io, &
+      &             dat%topo%alphanb,dat%topo%bpair,dat%topo%eeqgam)
+    end if
 
     if (present(iostat)) then
       iostat = io

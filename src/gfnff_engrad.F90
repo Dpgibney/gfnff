@@ -96,7 +96,7 @@ contains  !> MODULE PROCEDURES START HERE
 !> 
 !---------------------------------------------------
   subroutine gfnff_eg(pr,n,ichrg,at,xyz,makeq,g,etot,res_gff, &
-  &          param,topo,nlist,solvation,update,version,accuracy,io)
+  &          param,topo,nlist,solvation,update,version,accuracy,io,alphanb,bpair,eeqgam)
 
     use gfnff_param,only:efield,gffVersion,gfnff_thresholds
     use gfnff_gdisp0
@@ -109,6 +109,13 @@ contains  !> MODULE PROCEDURES START HERE
     type(TGFFData),intent(in) :: param
     type(TGFFTopology),intent(in) :: topo
     type(TGFFNeighbourList),intent(inout) :: nlist
+    !> The tables over all pairs that are only read here: topo%alphanb, topo%bpair and
+    !> gammij = 1/sqrt(alpeeq(i)+alpeeq(j)) of the EEQ model (pairs j < i, packed). The
+    !> caller passes the arrays of the topology or the copies that all topologies with the
+    !> same values share (module gfnff_shared); they are used instead of topo%...
+    real(wp),intent(in) :: alphanb(n*(n+1)/2)
+    integer,intent(in) :: bpair(n*(n+1)/2)
+    real(wp),intent(in) :: eeqgam(n*(n+1)/2)
 
     type(TBorn),allocatable,intent(inout) :: solvation
     logical,intent(in) :: update
@@ -251,7 +258,7 @@ contains  !> MODULE PROCEDURES START HERE
     if (allocated(nlist%q)) then
       nlist%initialized = size(nlist%q) == n
     end if
-    call gfnff_hbset0(n,at,xyz,sqrab,topo,nhb1,nhb2,nxb,hbthr1,hbthr2)
+    call gfnff_hbset0(n,at,xyz,sqrab,topo,bpair,nhb1,nhb2,nxb,hbthr1,hbthr2)
     nlist%initialized = nlist%initialized.and.nhb1 <= nlist%nhb1 &
        & .and.nhb2 <= nlist%nhb2.and.nxb <= nlist%nxb
     require_update = .not.nlist%initialized
@@ -264,7 +271,7 @@ contains  !> MODULE PROCEDURES START HERE
       nlist%hbrefgeo(:,:) = xyz
     end if
     if (update.or.require_update) then
-      call gfnff_hbset(n,at,xyz,sqrab,topo,nlist,hbthr1,hbthr2)
+      call gfnff_hbset(n,at,xyz,sqrab,topo,bpair,nlist,hbthr1,hbthr2)
     end if
 !      if (pr) call timer%measure(10)
 
@@ -299,7 +306,7 @@ contains  !> MODULE PROCEDURES START HERE
     !> atom iat from its own row is summed in gacc and added after the row; its entry
     !> is still zero then (later rows add to it as jat).
     !$omp parallel default(none) reduction(+:erep, g) &
-    !$omp shared(n, xs, ys, zs, zrp, srab, sqrab, repthr, topo, param) &
+    !$omp shared(n, xs, ys, zs, zrp, srab, sqrab, repthr, param, alphanb, bpair) &
     !$omp private(iat, jat, m, ij, k, nrp, nin, gacc, jl, wa, wb, wc, wd, we, w3x, w3y, w3z, wxj, wyj, wzj, &
     !$omp&        gsx, gsy, gsz)
     allocate (jl(n),wa(n),wb(n),wc(n),wd(n),we(n),w3x(n),w3y(n),w3z(n),wxj(n),wyj(n),wzj(n))
@@ -312,20 +319,20 @@ contains  !> MODULE PROCEDURES START HERE
       if (2*nin .ge. iat-1) then
         nrp = iat-1
         call gfnff_k_rep_dense(nrp,xs(iat),ys(iat),zs(iat),zrp(iat),param%repscaln,xs,ys,zs, &
-           &                   sqrab(m+1),srab(m+1),topo%alphanb(m+1),zrp,topo%bpair(m+1),repthr, &
+           &                   sqrab(m+1),srab(m+1),alphanb(m+1),zrp,bpair(m+1),repthr, &
            &                   wd,we,w3x,w3y,w3z,gsx,gsy,gsz,erep,gacc)
       else
         nrp = 0
         do jat = 1,iat-1
           jl(nrp+1) = jat
-          nrp = nrp+merge(1,0,sqrab(m+jat) .le. repthr.and.topo%bpair(m+jat) .ne. 1)
+          nrp = nrp+merge(1,0,sqrab(m+jat) .le. repthr.and.bpair(m+jat) .ne. 1)
         end do
         if (nrp .eq. 0) cycle
         do k = 1,nrp
           jat = jl(k)
           ij = m+jat
           wa(k) = srab(ij)
-          wb(k) = topo%alphanb(ij)
+          wb(k) = alphanb(ij)
           wc(k) = zrp(jat)
           wxj(k) = xs(jat)
           wyj(k) = ys(jat)
@@ -403,9 +410,8 @@ contains  !> MODULE PROCEDURES START HERE
 !!!!!!
 
 !      if (pr) call timer%measure(4,'EEQ energy and q')
-    call gfnff_eeqgam_update(n,topo%alpeeq,nlist)
     call goed_gfnff(accuracy .gt. 1,n,at,sqrab,srab,&         ! modified version
-   &                dfloat(ichrg),eeqtmp,cn,nlist%q,ees,solvation,param,topo,io,nlist%eeqgam)  ! without dq/dr
+   &                dfloat(ichrg),eeqtmp,cn,nlist%q,ees,solvation,param,topo,io,eeqgam)  ! without dq/dr
 !    if (pr) call timer%measure(4)
 
 !!!!!!!!
@@ -439,7 +445,7 @@ contains  !> MODULE PROCEDURES START HERE
     !> formed here in the order of j. Every term has the same value and is added in
     !> the same order as in the former loop over pairs.
     !$omp parallel default(none) reduction (+:g) &
-    !$omp shared(nlist,n,sqrab,srab,eeqtmp,xs,ys,zs) &
+    !$omp shared(nlist,n,sqrab,srab,eeqtmp,xs,ys,zs,eeqgam) &
     !$omp private(i,j,k,gacc,wa,w3x,w3y,w3z,gsx,gsy,gsz)
     allocate (wa(n),w3x(n),w3y(n),w3z(n))
     allocate (gsx(n),gsy(n),gsz(n),source=0.0_wp)
@@ -448,7 +454,7 @@ contains  !> MODULE PROCEDURES START HERE
       if (i .eq. 1) cycle
       k = i*(i-1)/2
       call gfnff_k_es_row(i-1,xs(i),ys(i),zs(i),nlist%q(i),xs,ys,zs,nlist%q,sqrab(k+1),srab(k+1), &
-         &                nlist%eeqgam(k+1),eeqtmp(k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
+         &                eeqgam(k+1),eeqtmp(k+1),wa,w3x,w3y,w3z,gsx,gsy,gsz,gacc)
       gsx(i) = gsx(i)+gacc(1)            !> g(:,i) = g(:,i)+gacc
       gsy(i) = gsy(i)+gacc(2)
       gsz(i) = gsz(i)+gacc(3)
@@ -884,7 +890,7 @@ contains  !> MODULE PROCEDURES START HERE
       cn = 0
 !> asymtotically for R=inf, Etot is the SIE contaminted EES
 !> which is computed here to get the atomization energy De,n,at(n)
-      call goed_gfnff(.true.,n,at,sqrab,srab,dfloat(ichrg),eeqtmp,cn,qtmp,eesinf,solvation,param,topo,io,nlist%eeqgam)
+      call goed_gfnff(.true.,n,at,sqrab,srab,dfloat(ichrg),eeqtmp,cn,qtmp,eesinf,solvation,param,topo,io,eeqgam)
       de = -(etot-eesinf)
     end if
 !> write resusts to res type
@@ -1534,7 +1540,7 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),intent(out) :: eeqtmp(n*(n+1)/2)   !> erf(gammij*r) of the pairs, for the gradient
     type(TBorn),allocatable,intent(in) :: gbsa    !> solvation object
     integer,intent(out) :: io   !> return status
-    real(wp),intent(in) :: gam(n*(n+1)/2)   !> gammij of the pairs, see gfnff_eeqgam_update
+    real(wp),intent(in) :: gam(n*(n+1)/2)   !> gammij of the pairs, see gfnff_eg
     !> LOCAL
     integer :: m,i,j,ii,ij,lda,off
     integer :: io1,io2
@@ -1700,33 +1706,6 @@ contains  !> MODULE PROCEDURES START HERE
       y = x**a
     end if
   end function hbpow
-
-  subroutine gfnff_eeqgam_update(n,alp,nlist)
-!> gammij = 1/sqrt(alp(i)+alp(j)) of the EEQ model depends on the topology only. It was
-!> computed in every call (a division and a square root per pair); nlist%eeqgam keeps
-!> it for the pairs j < i (packed, i*(i-1)/2+j) and is only recomputed if alp changes.
-    implicit none
-    integer,intent(in) :: n
-    real(wp),intent(in) :: alp(n)
-    type(TGFFNeighbourList),intent(inout) :: nlist
-    integer :: i,j,k
-    if (allocated(nlist%eeqalp)) then
-      if (size(nlist%eeqalp) .eq. n) then
-        if (all(nlist%eeqalp(1:n) .eq. alp(1:n))) return
-      end if
-      deallocate (nlist%eeqalp,nlist%eeqgam)
-    end if
-    allocate (nlist%eeqgam(n*(n+1)/2),nlist%eeqalp(n))
-    nlist%eeqalp(1:n) = alp(1:n)
-    nlist%eeqgam = 0.0_wp
-    do i = 2,n
-      k = i*(i-1)/2
-      !$omp simd
-      do j = 1,i-1
-        nlist%eeqgam(k+j) = 1./sqrt(alp(i)+alp(j))
-      end do
-    end do
-  end subroutine gfnff_eeqgam_update
 
   subroutine gfnff_hbq_update(n,qa,param,nlist)
 !> The HB terms scale with exp(hbst*q)/(exp(hbst*q)+hbsf) of the hydrogen and with

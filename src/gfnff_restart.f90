@@ -119,6 +119,8 @@ contains  !> MODULE PROCEDURES START HERE
              & topo%qfrag,topo%hbbas,topo%hbaci
           !> (the factors of zetac6 are not in the file: the dispersion term reads zetac6)
           if (allocated(topo%zetaat)) deallocate (topo%zetaat)
+          !> alphanb and bpair are new: the shared tables are looked up again
+          topo%sh_tried = .false.
         else
           if (verbose) &
             write (stdout,'("Dimension missmatch in restart file.",a)') source

@@ -134,6 +134,21 @@ module gfnff_data_types
     !> bit for every pair (checked where zetac6 is set): the dispersion routine then takes
     !> the factors and does not read the array over all pairs
     real(wp),allocatable :: zetaat(:)
+    !> For the energy routine (module gfnff_shared, made at the first energy call; sh_tried
+    !> tells that this was done):
+    !> gammij = 1/sqrt(alpeeq(i)+alpeeq(j)) of the EEQ model for the pairs j < i (packed,
+    !> i*(i-1)/2+j) and the alpeeq values it was made from, and the three tables over all
+    !> pairs that the energy routine only reads, alphanb, bpair and eeqgam, as pointers to
+    !> one copy for all topologies that hold the same values. Either the three pointers are
+    !> associated (eeqgam is not allocated then), or none is and the arrays of the topology
+    !> are read. Whoever changes alphanb or bpair of a topology in use has to set sh_tried
+    !> to .false. (a change of alpeeq is noticed).
+    real(wp),allocatable :: eeqgam(:)
+    real(wp),allocatable :: eeqalp(:)
+    real(wp),pointer,contiguous :: sh_alphanb(:) => null()
+    real(wp),pointer,contiguous :: sh_eeqgam(:) => null()
+    integer,pointer,contiguous :: sh_bpair(:) => null()
+    logical :: sh_tried = .false.
     real(wp),allocatable :: qfrag(:)   ! fragment charge (for EEQ)
     real(wp),allocatable :: hbbas(:)   ! HB donor atom basicity
     real(wp),allocatable :: hbaci(:)   ! HB acceptor atom acidity
@@ -172,10 +187,6 @@ module gfnff_data_types
     !> hbq(2,i) as A or B, and the (topology) charges they were made from
     real(wp),allocatable :: hbq(:,:)
     real(wp),allocatable :: hbqref(:)
-    !> gammij = 1/sqrt(alp(i)+alp(j)) of the EEQ model for the pairs j < i (packed,
-    !> i*(i-1)/2+j), and the alp (topology) values it was made from
-    real(wp),allocatable :: eeqgam(:)
-    real(wp),allocatable :: eeqalp(:)
   end type TGFFNeighbourList
 
   interface new
