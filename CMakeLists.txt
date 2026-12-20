@@ -64,6 +64,9 @@ set(
 IF(WITH_GBSA)
 add_definitions(-DWITH_GBSA)
 ENDIF()
+IF(WITH_XB_FIX)
+add_definitions(-DGFNFF_XB_FIX)
+ENDIF()
 
 # gfnff-lib sources
 set(srcs)

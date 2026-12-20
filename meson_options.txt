@@ -47,4 +47,11 @@ option(
   value: true,
   description: 'build with GBSA/ALPB support',
 )
+option(
+  'xb_fix',
+  type: 'boolean',
+  value: false,
+  yield: true,
+  description: 'halogen-bond list: cutoff tested with each candidate\'s own A...B distance (changes results, see src/gfnff_build.F90)',
+)
 

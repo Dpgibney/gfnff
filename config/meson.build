@@ -164,4 +164,9 @@ add_project_arguments('-DWITH_GBSA', language: 'fortran')
 #subdir('gbsa')
 endif
 
+# halogen-bond list: cutoff tested with each candidate's own distance (src/gfnff_build.F90)
+if get_option('xb_fix')
+add_project_arguments('-DGFNFF_XB_FIX', language: 'fortran')
+endif
+
 

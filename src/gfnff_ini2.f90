@@ -26,6 +26,7 @@ module gfnff_ini2
   use gfnff_data_types,only:TGFFData,TGFFNeighbourList,TGFFTopology
   use gfnff_helpers, only: lin,bangl
   use gfnff_vecmath,only:gfnff_k_hb_lists
+  use gfnff_build,only:xb_fix
   implicit none
   private
 
@@ -1086,12 +1087,21 @@ contains  !> MODULE PROCEDURES START HERE
 !* (zero, and the pair is always taken). The number is formed here from
 !* the coordinates, and for that same place, so that the lists are the
 !* ones they always were.
+!* With the build option xb_fix (gfnff_build) it is the squared distance
+!* of the pair (i,j) itself, which is what the cutoff is meant to test.
 !***********************************************************************
     implicit none
     integer,intent(in) :: n,i,j
     real(wp),intent(in) :: xyz(3,n)
     real(wp) :: r2,dx,dy,dz
     integer :: ij,ir,jr
+    if (xb_fix) then
+      dx = xyz(1,i)-xyz(1,j)
+      dy = xyz(2,i)-xyz(2,j)
+      dz = xyz(3,i)-xyz(3,j)
+      r2 = ((dx*dx)+(dy*dy))+(dz*dz)
+      return
+    end if
     ij = j+i*(i-1)/2
     !> row ir and column jr <= ir of element ij of the packed triangle
     ir = i
