@@ -48,6 +48,7 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
       & wrp, trj2, angWeight, angGrid, sasa, dsdrt)
    use gfnff_vecmath, only : gfnff_k_numsa, gfnff_k_solv
    use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
+   use, intrinsic :: iso_c_binding, only : c_float
 
    !> Number of atoms
    integer, intent(in) :: nat
@@ -87,13 +88,14 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
    real(wp), allocatable :: grds(:, :), grads(:, :)
    integer, allocatable :: grdi(:)
    real(wp), allocatable :: gxs(:), gys(:), gzs(:), rout(:), rin(:)
+   real(c_float), allocatable :: gxf(:), gyf(:), gzf(:)
 
    if (gfnff_k_solv() /= 0) then
       ! the same numbers from the C code (gfnff_kernels.c, numsa_body): the loop
       ! below in another order of work. It writes every element of sasa and dsdrt.
       ngrid = size(angGrid, 2)
-      ! the directions, padded with NaN up to a multiple of 8
-      nnk = 8*((ngrid+7)/8)
+      ! the directions, padded with NaN up to a multiple of 16
+      nnk = 16*((ngrid+15)/16)
       allocate(gxs(nnk), gys(nnk), gzs(nnk), rout(nat), rin(nat))
       gxs(:) = ieee_value(1.0_wp, ieee_quiet_nan)
       gys(:) = gxs
@@ -108,17 +110,22 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
          gdev = max(gdev, abs((angGrid(1,ip)**2+angGrid(2,ip)**2+angGrid(3,ip)**2)-1.0_wp))
       end do
       gmax = gmax*(1.0_wp+1.0e-12_wp)
+      ! and in single precision
+      allocate(gxf(nnk), gyf(nnk), gzf(nnk))
+      gxf(:) = real(gxs, c_float)
+      gyf(:) = real(gys, c_float)
+      gzf(:) = real(gzs, c_float)
       do iat = 1, nat
          rout(iat) = sqrt(trj2(2,iat))
          rin(iat) = sqrt(trj2(1,iat))
       end do
       !$omp parallel do default(none) shared(sasa, dsdrt) &
       !$omp shared(nat, vdwsa, nnsas, xyz, wrp, angWeight, nnlists, trj2) &
-      !$omp shared(ngrid, gxs, gys, gzs, rout, rin, gmax, gdev) private(iat)
+      !$omp shared(ngrid, gxs, gys, gzs, gxf, gyf, gzf, rout, rin, gmax, gdev) private(iat)
       do iat = 1, nat
          sasa(iat) = gfnff_k_numsa(iat, nat, nnsas(iat), nnlists(:,iat), xyz, vdwsa, &
-            & trj2, rout, rin, wrp(iat), ngrid, gxs, gys, gzs, angWeight, gmax, gdev, &
-            & ah0, ah1, ah3, tolsesp, dsdrt(:,:,iat))
+            & trj2, rout, rin, wrp(iat), ngrid, gxs, gys, gzs, gxf, gyf, gzf, angWeight, &
+            & gmax, gdev, ah0, ah1, ah3, tolsesp, dsdrt(:,:,iat))
       end do
       return
    end if

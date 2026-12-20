@@ -1368,32 +1368,31 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
    - Only neighbours that can come that close to a grid point are kept (in
      list order): the others never pass s < ro2, and the test against the
      distance of the two atoms leaves a wide margin for rounding.
-   - Whether a point is buried is first decided with an approximate value
-     of s - ri2 that costs three multiplications and additions per point
-     and neighbour, k + g.e (see numsa_body).  Its difference from s - ri2
-     as the Fortran loop computes it is far below a margin M; where the
-     approximate value is within M of 0 (none such in the test molecules),
-     s as the Fortran loop computes it decides.  So every decision is the one
-     of the Fortran loop.
+   - The tests s <= ri2 and s < ro2 are first made with an approximate value
+     of s - limit that costs three multiplications and additions per point
+     and neighbour, k + g.e, in single precision (see numsa_body).  Its
+     difference from s - limit as the Fortran loop computes it is below a
+     margin Mf; where the approximate value is within Mf of 0 (none such in
+     the test molecules), s as the Fortran loop computes it decides.  So
+     every decision is the one of the Fortran loop.
    - Whether a point is buried does not depend on the order of the tests: it
      is buried if any neighbour has s <= ri2.  Up to SA_NEAR near neighbours
      are tried first, for all points at once (that settles most buried
-     points), then all kept neighbours for the others.
-   - For the free points, s as the Fortran loop computes it, with every
-     neighbour that may come within the outer limit of one of them (a bound
-     of the approximate value of s - ro2 over the box of the free directions
-     leaves out the others; it, too, has a wide margin).  The pairs with
-     s < ro2 are kept in the order of the Fortran loop: point after point,
-     within a point neighbour after neighbour in list order.  Then their
-     factors and derivative terms, the product of every point factor after
-     factor in that order, and the surface and the gradient column, point
-     after point.
+     points), then all kept neighbours for the others.  That pass also marks,
+     for every point, the neighbours that may come within its outer limit
+     (one bit each).
+   - For the free points, the marked pairs in the order of the Fortran loop:
+     point after point, within a point neighbour after neighbour in list
+     order.  For each, s as the Fortran loop computes it; the pairs with
+     s < ro2 get their factors and derivative terms, the others the factor 1
+     and no terms.  Then the product of every point, factor after factor in
+     that order, and the surface and the gradient column, point after point.
    The squared distances, factors and derivative terms are the same
    expressions with the same operations in the same order (no fused
    multiply-add), so every number is the one of the Fortran loop.  The
    approximate values may use fused multiply-adds: they decide nothing by
-   themselves.  The AVX2 and AVX-512 versions pick out the points and pairs
-   that are kept with vector instructions, in the same order.  */
+   themselves.  The AVX2 and AVX-512 versions pick out the points that are
+   kept with vector instructions, in the same order.  */
 
 #define SA_NEAR 8  /* near neighbours tried first for every point */
 #define SA_R1 3.4  /* near: those within SA_R1 bohr, then within SA_R2 */
@@ -1403,28 +1402,30 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
 ALWAYS_INLINE size_t
 numsa_ndouble (int nno, int ngrid)
 {
-  const size_t c = (size_t) nno + 8, g = (size_t) ngrid + 8;
-  return 17 * c + 7 * g;
+  const size_t c = (size_t) nno + 16, g = (size_t) ngrid + 16;
+  const size_t nw = ((size_t) nno + 63) / 64 + 1;
+  return 7 * c + 3 * g + (5 * c + 4 * g + 1) / 2 + nw * g;
 }
 
 ALWAYS_INLINE size_t
 numsa_nint (int nno, int ngrid)
 {
-  return 2 * ((size_t) nno + 8) + (size_t) ngrid + 8;
+  return (size_t) nno + 16 + (size_t) ngrid + 16;
 }
 
-/* The pairs of a free point and a neighbour within its outer limit:
-   buffers of every thread, grown as needed and kept.  */
+/* The marked pairs of the free points: buffers of every thread, grown as
+   needed and kept.  */
 static _Thread_local double *sa_dbuf;
 static _Thread_local size_t sa_ndbuf;
 static _Thread_local int *sa_ibuf;
 static _Thread_local size_t sa_nibuf;
 
-/* The approximate value k + g.e for direction (gx, gy, gz) */
+/* The approximate value k + g.e for direction (gx, gy, gz), in single
+   precision */
 #define SA_T(k, ex, ey, ez, gx, gy, gz)                                       \
-  (use_fma ? __builtin_fma ((gz), (ez),                                       \
-                            __builtin_fma ((gy), (ey),                        \
-                                           __builtin_fma ((gx), (ex), (k))))  \
+  (use_fma ? __builtin_fmaf ((gz), (ez),                                      \
+                             __builtin_fmaf ((gy), (ey),                      \
+                                             __builtin_fmaf ((gx), (ex), (k)))) \
            : ((k) + (gx) * (ex) + (gy) * (ey) + (gz) * (ez)))
 
 /* What the test of a point by the distances of the Fortran loop needs */
@@ -1437,7 +1438,7 @@ struct sa_atom
 
 /* Whether the grid point of direction ip is free, by the squared distances
    of the Fortran loop (for the rare points whose smallest approximate value
-   is within M of 0) */
+   is within Mf of 0) */
 ALWAYS_INLINE int
 sa_exact_free (const struct sa_atom *a, int ip)
 {
@@ -1449,6 +1450,14 @@ sa_exact_free (const struct sa_atom *a, int ip)
       return 0;
   return 1;
 }
+
+/* The neighbours of an atom in single precision for the second pass: k for
+   the inner limit, e, and the threshold of the outer limit */
+struct sa_nbr
+{
+  const float *kb, *ex, *ey, *ez, *th;
+  int nf;
+};
 
 #if K_MULTI
 #include <immintrin.h>
@@ -1485,222 +1494,247 @@ static const unsigned char sa_lut32[16][16] __attribute__ ((aligned (16))) = {
 #undef L2
 #undef L3
 
-/* The vector stores below write whole vectors: up to 7 elements past the
+/* The vector stores below write whole vectors: up to 15 elements past the
    last one kept (the arrays have room for that).  */
 
 /* The points left after the near neighbours (smallest approximate value not
    below lim), in order: their numbers and directions.  */
 K_AVX512_FMA static int
-sa_keep1_avx512 (int ngrid, cdp mb, double lim, cdp gxs, cdp gys, cdp gzs,
-                 int *restrict rem, dp qgx, dp qgy, dp qgz)
+sa_keep1_avx512 (int ngrid, const float *restrict mb, float lim,
+                 const float *restrict gx, const float *restrict gy,
+                 const float *restrict gz, int *restrict rem,
+                 float *restrict qx, float *restrict qy, float *restrict qz)
 {
-  const __m512d vl = _mm512_set1_pd (lim);
-  const __m256i iota = _mm256_setr_epi32 (0, 1, 2, 3, 4, 5, 6, 7);
+  const __m512 vl = _mm512_set1_ps (lim);
+  const __m512i iota = _mm512_setr_epi32 (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                                          11, 12, 13, 14, 15);
   int nr = 0;
-  for (int ip = 0; ip < ngrid; ip += 8)
+  for (int ip = 0; ip < ngrid; ip += 16)
     {
-      const __mmask8 valid
-        = ngrid - ip >= 8 ? 0xff : (__mmask8) ((1u << (ngrid - ip)) - 1);
-      const __mmask8 keep = _mm512_mask_cmp_pd_mask (
-        valid, _mm512_loadu_pd (mb + ip), vl, _CMP_NLT_UQ);
-      const __m256i idx = _mm256_add_epi32 (_mm256_set1_epi32 (ip), iota);
-      _mm256_storeu_si256 ((__m256i *) (rem + nr),
-                           _mm256_maskz_compress_epi32 (keep, idx));
-      _mm512_storeu_pd (qgx + nr, _mm512_maskz_compress_pd (
-                                    keep, _mm512_loadu_pd (gxs + ip)));
-      _mm512_storeu_pd (qgy + nr, _mm512_maskz_compress_pd (
-                                    keep, _mm512_loadu_pd (gys + ip)));
-      _mm512_storeu_pd (qgz + nr, _mm512_maskz_compress_pd (
-                                    keep, _mm512_loadu_pd (gzs + ip)));
+      const __mmask16 valid = ngrid - ip >= 16
+                                ? 0xffff
+                                : (__mmask16) ((1u << (ngrid - ip)) - 1);
+      const __mmask16 keep = _mm512_mask_cmp_ps_mask (
+        valid, _mm512_loadu_ps (mb + ip), vl, _CMP_NLT_UQ);
+      const __m512i idx = _mm512_add_epi32 (_mm512_set1_epi32 (ip), iota);
+      _mm512_storeu_si512 (rem + nr, _mm512_maskz_compress_epi32 (keep, idx));
+      _mm512_storeu_ps (qx + nr, _mm512_maskz_compress_ps (
+                                   keep, _mm512_loadu_ps (gx + ip)));
+      _mm512_storeu_ps (qy + nr, _mm512_maskz_compress_ps (
+                                   keep, _mm512_loadu_ps (gy + ip)));
+      _mm512_storeu_ps (qz + nr, _mm512_maskz_compress_ps (
+                                   keep, _mm512_loadu_ps (gz + ip)));
       nr += __builtin_popcount (keep);
     }
   return nr;
 }
 
 K_AVX2_FMA static int
-sa_keep1_avx2 (int ngrid, cdp mb, double lim, cdp gxs, cdp gys, cdp gzs,
-               int *restrict rem, dp qgx, dp qgy, dp qgz)
+sa_keep1_avx2 (int ngrid, const float *restrict mb, float lim,
+               const float *restrict gx, const float *restrict gy,
+               const float *restrict gz, int *restrict rem,
+               float *restrict qx, float *restrict qy, float *restrict qz)
 {
-  const __m256d vl = _mm256_set1_pd (lim);
+  const __m128 vl = _mm_set1_ps (lim);
   const __m128i iota = _mm_setr_epi32 (0, 1, 2, 3);
   int nr = 0;
   for (int ip = 0; ip < ngrid; ip += 4)
     {
       const int valid = ngrid - ip >= 4 ? 15 : (1 << (ngrid - ip)) - 1;
-      const int keep = _mm256_movemask_pd (_mm256_cmp_pd (
-                         _mm256_loadu_pd (mb + ip), vl, _CMP_NLT_UQ))
+      const int keep = _mm_movemask_ps (_mm_cmp_ps (_mm_loadu_ps (mb + ip), vl,
+                                                    _CMP_NLT_UQ))
                        & valid;
-      const __m256i p64 = _mm256_load_si256 ((const __m256i *) sa_lut64[keep]);
-      const __m128i p32 = _mm_load_si128 ((const __m128i *) sa_lut32[keep]);
+      const __m128i p = _mm_load_si128 ((const __m128i *) sa_lut32[keep]);
       const __m128i idx = _mm_add_epi32 (_mm_set1_epi32 (ip), iota);
-      _mm_storeu_si128 ((__m128i *) (rem + nr), _mm_shuffle_epi8 (idx, p32));
-      _mm256_storeu_pd (qgx + nr,
-                        _mm256_castsi256_pd (_mm256_permutevar8x32_epi32 (
-                          _mm256_castpd_si256 (_mm256_loadu_pd (gxs + ip)), p64)));
-      _mm256_storeu_pd (qgy + nr,
-                        _mm256_castsi256_pd (_mm256_permutevar8x32_epi32 (
-                          _mm256_castpd_si256 (_mm256_loadu_pd (gys + ip)), p64)));
-      _mm256_storeu_pd (qgz + nr,
-                        _mm256_castsi256_pd (_mm256_permutevar8x32_epi32 (
-                          _mm256_castpd_si256 (_mm256_loadu_pd (gzs + ip)), p64)));
+      _mm_storeu_si128 ((__m128i *) (rem + nr), _mm_shuffle_epi8 (idx, p));
+      _mm_storeu_si128 ((__m128i *) (qx + nr), _mm_shuffle_epi8 (
+                          _mm_castps_si128 (_mm_loadu_ps (gx + ip)), p));
+      _mm_storeu_si128 ((__m128i *) (qy + nr), _mm_shuffle_epi8 (
+                          _mm_castps_si128 (_mm_loadu_ps (gy + ip)), p));
+      _mm_storeu_si128 ((__m128i *) (qz + nr), _mm_shuffle_epi8 (
+                          _mm_castps_si128 (_mm_loadu_ps (gz + ip)), p));
       nr += __builtin_popcount (keep);
     }
   return nr;
 }
 
-/* Of the points left, the free ones (smallest approximate value above M;
-   within M of 0: the distances decide), in order, in place.  */
-K_AVX512_FMA static int
-sa_keep2_avx512 (int nr, cdp mb, double M, int *restrict rem, dp qgx, dp qgy,
-                 dp qgz, const struct sa_atom *a)
+/* The second pass for the nrp points left (a multiple of 16): the smallest
+   approximate value of all neighbours (mb), and the bits of the neighbours
+   with a value below their threshold, 64 neighbours a word (cand, word w of
+   point r at cand[w * nrp + r]).  */
+K_AVX512_FMA static void
+sa_pass2_avx512 (int nrp, const float *restrict qx, const float *restrict qy,
+                 const float *restrict qz, const struct sa_nbr *b,
+                 float *restrict mb, uint64_t *restrict cand)
 {
-  const __m512d vp = _mm512_set1_pd (M), vm = _mm512_set1_pd (-M);
-  int nfree = 0;
-  for (int r = 0; r < nr; r += 8)
+  const int nf = b->nf, nw = (nf + 63) >> 6;
+  for (int r = 0; r < nrp; r += 16)
     {
-      const __mmask8 valid
-        = nr - r >= 8 ? 0xff : (__mmask8) ((1u << (nr - r)) - 1);
-      const __m512d m = _mm512_loadu_pd (mb + r);
-      __mmask8 fr = _mm512_mask_cmp_pd_mask (valid, m, vp, _CMP_GT_OQ);
-      const __mmask8 unc
-        = valid & ~fr & ~_mm512_cmp_pd_mask (m, vm, _CMP_LT_OQ);
+      const __m512 gx = _mm512_loadu_ps (qx + r);
+      const __m512 gy = _mm512_loadu_ps (qy + r);
+      const __m512 gz = _mm512_loadu_ps (qz + r);
+      __m512 m = _mm512_set1_ps (INFINITY);
+      for (int w = 0; w < nw; w++)
+        {
+          __m512i c0 = _mm512_setzero_si512 (), c1 = _mm512_setzero_si512 ();
+          const int i1 = 64 * w + 64 < nf ? 64 * w + 64 : nf;
+          for (int i = 64 * w; i < i1; i++)
+            {
+              const __m512 t = _mm512_fmadd_ps (
+                gz, _mm512_set1_ps (b->ez[i]),
+                _mm512_fmadd_ps (gy, _mm512_set1_ps (b->ey[i]),
+                                 _mm512_fmadd_ps (gx, _mm512_set1_ps (b->ex[i]),
+                                                  _mm512_set1_ps (b->kb[i]))));
+              m = _mm512_min_ps (t, m); /* t < m ? t : m */
+              const __mmask16 in = _mm512_cmp_ps_mask (
+                t, _mm512_set1_ps (b->th[i]), _CMP_LT_OQ);
+              const __m512i bit
+                = _mm512_set1_epi64 ((long long) (1ull << (i & 63)));
+              c0 = _mm512_mask_or_epi64 (c0, (__mmask8) in, c0, bit);
+              c1 = _mm512_mask_or_epi64 (c1, (__mmask8) (in >> 8), c1, bit);
+            }
+          _mm512_storeu_si512 (cand + (ptrdiff_t) w * nrp + r, c0);
+          _mm512_storeu_si512 (cand + (ptrdiff_t) w * nrp + r + 8, c1);
+        }
+      _mm512_storeu_ps (mb + r, m);
+    }
+}
+
+K_AVX2_FMA static void
+sa_pass2_avx2 (int nrp, const float *restrict qx, const float *restrict qy,
+               const float *restrict qz, const struct sa_nbr *b,
+               float *restrict mb, uint64_t *restrict cand)
+{
+  const int nf = b->nf, nw = (nf + 63) >> 6;
+  for (int r = 0; r < nrp; r += 8)
+    {
+      const __m256 gx = _mm256_loadu_ps (qx + r);
+      const __m256 gy = _mm256_loadu_ps (qy + r);
+      const __m256 gz = _mm256_loadu_ps (qz + r);
+      __m256 m = _mm256_set1_ps (INFINITY);
+      for (int w = 0; w < nw; w++)
+        {
+          __m256i c0 = _mm256_setzero_si256 (), c1 = _mm256_setzero_si256 ();
+          const int i1 = 64 * w + 64 < nf ? 64 * w + 64 : nf;
+          for (int i = 64 * w; i < i1; i++)
+            {
+              const __m256 t = _mm256_fmadd_ps (
+                gz, _mm256_set1_ps (b->ez[i]),
+                _mm256_fmadd_ps (gy, _mm256_set1_ps (b->ey[i]),
+                                 _mm256_fmadd_ps (gx, _mm256_set1_ps (b->ex[i]),
+                                                  _mm256_set1_ps (b->kb[i]))));
+              m = _mm256_min_ps (t, m); /* t < m ? t : m */
+              const __m256i in = _mm256_castps_si256 (
+                _mm256_cmp_ps (t, _mm256_set1_ps (b->th[i]), _CMP_LT_OQ));
+              const __m256i bit
+                = _mm256_set1_epi64x ((long long) (1ull << (i & 63)));
+              c0 = _mm256_or_si256 (
+                c0, _mm256_and_si256 (bit, _mm256_cvtepi32_epi64 (
+                                             _mm256_castsi256_si128 (in))));
+              c1 = _mm256_or_si256 (
+                c1, _mm256_and_si256 (bit, _mm256_cvtepi32_epi64 (
+                                             _mm256_extracti128_si256 (in, 1))));
+            }
+          _mm256_storeu_si256 ((__m256i *) (cand + (ptrdiff_t) w * nrp + r), c0);
+          _mm256_storeu_si256 ((__m256i *) (cand + (ptrdiff_t) w * nrp + r + 4),
+                               c1);
+        }
+      _mm256_storeu_ps (mb + r, m);
+    }
+}
+
+/* Of the nr points left, the free ones (smallest approximate value above
+   lim; within lim of 0: the distances decide), in order, in place, with the
+   words of their bits (nw words, nrp apart).  */
+K_AVX512_FMA static int
+sa_keep2_avx512 (int nr, int nrp, int nw, const float *restrict mb, float lim,
+                 int *restrict rem, uint64_t *restrict cand,
+                 const struct sa_atom *a)
+{
+  const __m512 vp = _mm512_set1_ps (lim), vm = _mm512_set1_ps (-lim);
+  int nfree = 0;
+  for (int r = 0; r < nr; r += 16)
+    {
+      const __mmask16 valid = nr - r >= 16
+                                ? 0xffff
+                                : (__mmask16) ((1u << (nr - r)) - 1);
+      const __m512 m = _mm512_loadu_ps (mb + r);
+      __mmask16 fr = _mm512_mask_cmp_ps_mask (valid, m, vp, _CMP_GT_OQ);
+      const __mmask16 unc
+        = valid & ~fr & ~_mm512_cmp_ps_mask (m, vm, _CMP_LT_OQ);
       if (__builtin_expect (unc != 0, 0))
-        for (int l = 0; l < 8; l++)
+        for (int l = 0; l < 16; l++)
           if (unc >> l & 1)
-            fr |= (__mmask8) (sa_exact_free (a, rem[r + l]) << l);
-      const __m256i ri = _mm256_loadu_si256 ((const __m256i *) (rem + r));
-      const __m512d gx = _mm512_loadu_pd (qgx + r);
-      const __m512d gy = _mm512_loadu_pd (qgy + r);
-      const __m512d gz = _mm512_loadu_pd (qgz + r);
-      _mm256_storeu_si256 ((__m256i *) (rem + nfree),
-                           _mm256_maskz_compress_epi32 (fr, ri));
-      _mm512_storeu_pd (qgx + nfree, _mm512_maskz_compress_pd (fr, gx));
-      _mm512_storeu_pd (qgy + nfree, _mm512_maskz_compress_pd (fr, gy));
-      _mm512_storeu_pd (qgz + nfree, _mm512_maskz_compress_pd (fr, gz));
+            fr |= (__mmask16) (sa_exact_free (a, rem[r + l]) << l);
+      const __m512i ri = _mm512_loadu_si512 (rem + r);
+      _mm512_storeu_si512 (rem + nfree, _mm512_maskz_compress_epi32 (fr, ri));
+      const int plo = __builtin_popcount (fr & 0xff);
+      for (int w = 0; w < nw; w++)
+        {
+          uint64_t *cw = cand + (ptrdiff_t) w * nrp;
+          const __m512i c0 = _mm512_loadu_si512 (cw + r);
+          const __m512i c1 = _mm512_loadu_si512 (cw + r + 8);
+          _mm512_storeu_si512 (cw + nfree,
+                               _mm512_maskz_compress_epi64 ((__mmask8) fr, c0));
+          _mm512_storeu_si512 (cw + nfree + plo, _mm512_maskz_compress_epi64 (
+                                                   (__mmask8) (fr >> 8), c1));
+        }
       nfree += __builtin_popcount (fr);
     }
   return nfree;
 }
 
 K_AVX2_FMA static int
-sa_keep2_avx2 (int nr, cdp mb, double M, int *restrict rem, dp qgx, dp qgy,
-               dp qgz, const struct sa_atom *a)
+sa_keep2_avx2 (int nr, int nrp, int nw, const float *restrict mb, float lim,
+               int *restrict rem, uint64_t *restrict cand,
+               const struct sa_atom *a)
 {
-  const __m256d vp = _mm256_set1_pd (M), vm = _mm256_set1_pd (-M);
+  const __m128 vp = _mm_set1_ps (lim), vm = _mm_set1_ps (-lim);
   int nfree = 0;
   for (int r = 0; r < nr; r += 4)
     {
       const int valid = nr - r >= 4 ? 15 : (1 << (nr - r)) - 1;
-      const __m256d m = _mm256_loadu_pd (mb + r);
-      int fr = _mm256_movemask_pd (_mm256_cmp_pd (m, vp, _CMP_GT_OQ)) & valid;
-      const int unc
-        = valid & ~fr
-          & ~_mm256_movemask_pd (_mm256_cmp_pd (m, vm, _CMP_LT_OQ));
+      const __m128 m = _mm_loadu_ps (mb + r);
+      int fr = _mm_movemask_ps (_mm_cmp_ps (m, vp, _CMP_GT_OQ)) & valid;
+      const int unc = valid & ~fr
+                      & ~_mm_movemask_ps (_mm_cmp_ps (m, vm, _CMP_LT_OQ));
       if (__builtin_expect (unc != 0, 0))
         for (int l = 0; l < 4; l++)
           if (unc >> l & 1)
             fr |= sa_exact_free (a, rem[r + l]) << l;
-      const __m256i p64 = _mm256_load_si256 ((const __m256i *) sa_lut64[fr]);
       const __m128i p32 = _mm_load_si128 ((const __m128i *) sa_lut32[fr]);
+      const __m256i p64 = _mm256_load_si256 ((const __m256i *) sa_lut64[fr]);
       const __m128i ri = _mm_loadu_si128 ((const __m128i *) (rem + r));
-      const __m256i gx = _mm256_castpd_si256 (_mm256_loadu_pd (qgx + r));
-      const __m256i gy = _mm256_castpd_si256 (_mm256_loadu_pd (qgy + r));
-      const __m256i gz = _mm256_castpd_si256 (_mm256_loadu_pd (qgz + r));
       _mm_storeu_si128 ((__m128i *) (rem + nfree), _mm_shuffle_epi8 (ri, p32));
-      _mm256_storeu_pd (qgx + nfree, _mm256_castsi256_pd (
-                                       _mm256_permutevar8x32_epi32 (gx, p64)));
-      _mm256_storeu_pd (qgy + nfree, _mm256_castsi256_pd (
-                                       _mm256_permutevar8x32_epi32 (gy, p64)));
-      _mm256_storeu_pd (qgz + nfree, _mm256_castsi256_pd (
-                                       _mm256_permutevar8x32_epi32 (gz, p64)));
+      for (int w = 0; w < nw; w++)
+        {
+          uint64_t *cw = cand + (ptrdiff_t) w * nrp;
+          const __m256i c = _mm256_loadu_si256 ((const __m256i *) (cw + r));
+          _mm256_storeu_si256 ((__m256i *) (cw + nfree),
+                               _mm256_permutevar8x32_epi32 (c, p64));
+        }
       nfree += __builtin_popcount (fr);
     }
   return nfree;
-}
-
-/* The pairs of a free point (pp) and a neighbour (bf, padded to a multiple
-   of 8 with coordinates that are not a number) with s < ro2, s as the
-   Fortran loop computes it: point after point, within a point by neighbour
-   (hr: the point, hk: the neighbour).  */
-K_AVX512_FMA static int
-sa_pairs_avx512 (int nr, cdp ppx, cdp ppy, cdp ppz, int nbxp, cdp bfx,
-                 cdp bfy, cdp bfz, cdp bfro, int *restrict hk,
-                 int *restrict hr)
-{
-  const __m256i iota = _mm256_setr_epi32 (0, 1, 2, 3, 4, 5, 6, 7);
-  int nh = 0;
-  for (int r = 0; r < nr; r++)
-    {
-      const __m512d px = _mm512_set1_pd (ppx[r]), py = _mm512_set1_pd (ppy[r]);
-      const __m512d pz = _mm512_set1_pd (ppz[r]);
-      const __m256i vr = _mm256_set1_epi32 (r);
-      for (int k = 0; k < nbxp; k += 8)
-        {
-          const __m512d tx = _mm512_sub_pd (px, _mm512_loadu_pd (bfx + k));
-          const __m512d ty = _mm512_sub_pd (py, _mm512_loadu_pd (bfy + k));
-          const __m512d tz = _mm512_sub_pd (pz, _mm512_loadu_pd (bfz + k));
-          const __m512d t2 = _mm512_add_pd (
-            _mm512_add_pd (_mm512_mul_pd (tx, tx), _mm512_mul_pd (ty, ty)),
-            _mm512_mul_pd (tz, tz));
-          const __mmask8 in
-            = _mm512_cmp_pd_mask (t2, _mm512_loadu_pd (bfro + k), _CMP_LT_OQ);
-          const __m256i idx = _mm256_add_epi32 (_mm256_set1_epi32 (k), iota);
-          _mm256_storeu_si256 ((__m256i *) (hk + nh),
-                               _mm256_maskz_compress_epi32 (in, idx));
-          _mm256_storeu_si256 ((__m256i *) (hr + nh), vr);
-          nh += __builtin_popcount (in);
-        }
-    }
-  return nh;
-}
-
-K_AVX2_FMA static int
-sa_pairs_avx2 (int nr, cdp ppx, cdp ppy, cdp ppz, int nbxp, cdp bfx,
-               cdp bfy, cdp bfz, cdp bfro, int *restrict hk, int *restrict hr)
-{
-  const __m128i iota = _mm_setr_epi32 (0, 1, 2, 3);
-  int nh = 0;
-  for (int r = 0; r < nr; r++)
-    {
-      const __m256d px = _mm256_set1_pd (ppx[r]), py = _mm256_set1_pd (ppy[r]);
-      const __m256d pz = _mm256_set1_pd (ppz[r]);
-      const __m128i vr = _mm_set1_epi32 (r);
-      for (int k = 0; k < nbxp; k += 4)
-        {
-          const __m256d tx = _mm256_sub_pd (px, _mm256_loadu_pd (bfx + k));
-          const __m256d ty = _mm256_sub_pd (py, _mm256_loadu_pd (bfy + k));
-          const __m256d tz = _mm256_sub_pd (pz, _mm256_loadu_pd (bfz + k));
-          const __m256d t2 = _mm256_add_pd (
-            _mm256_add_pd (_mm256_mul_pd (tx, tx), _mm256_mul_pd (ty, ty)),
-            _mm256_mul_pd (tz, tz));
-          const int in = _mm256_movemask_pd (
-            _mm256_cmp_pd (t2, _mm256_loadu_pd (bfro + k), _CMP_LT_OQ));
-          const __m128i p32 = _mm_load_si128 ((const __m128i *) sa_lut32[in]);
-          const __m128i idx = _mm_add_epi32 (_mm_set1_epi32 (k), iota);
-          _mm_storeu_si128 ((__m128i *) (hk + nh), _mm_shuffle_epi8 (idx, p32));
-          _mm_storeu_si128 ((__m128i *) (hr + nh), vr);
-          nh += __builtin_popcount (in);
-        }
-    }
-  return nh;
 }
 #endif
 
 /* Atom iat (from 0) with neighbours nnl[0..nno-1] (atom numbers from 1).
    rout, rin: sqrt of the two limits trj2 of every atom; gxs, gys, gzs: the
-   directions of the grid, padded with numbers that are not a number up to a
-   multiple of 8; gmax the largest length of one, gdev the largest deviation
-   of its square from 1; dw and iw: work arrays of numsa_ndouble and
-   numsa_nint elements; level: 0 plain, 1 AVX2, 2 AVX-512 (a constant; the
-   approximate values use fused multiply-adds with 1 and 2).  Returns the
-   surface of the atom; grads, the gradient column of the atom (3*nat), is
-   overwritten.  */
+   directions of the grid, and gxf, gyf, gzf the same in single precision,
+   both padded with numbers that are not a number up to a multiple of 16;
+   gmax the largest length of one, gdev the largest deviation of its square
+   from 1; dw and iw: work arrays of numsa_ndouble and numsa_nint elements;
+   level: 0 plain, 1 AVX2, 2 AVX-512 (a constant; the approximate values use
+   fused multiply-adds with 1 and 2).  Returns the surface of the atom;
+   grads, the gradient column of the atom (3*nat), is overwritten.  */
 ALWAYS_INLINE double
 numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
             cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys,
-            cdp gzs, cdp angw, double gmax, double gdev, double ah0,
-            double ah1, double ah3, double tolsesp, dp dw, int *restrict iw,
-            dp grads, const int level)
+            cdp gzs, const float *restrict gxf, const float *restrict gyf,
+            const float *restrict gzf, cdp angw, double gmax, double gdev,
+            double ah0, double ah1, double ah3, double tolsesp, dp dw,
+            int *restrict iw, dp grads, const int level)
 {
   const int use_fma = level > 0;
   const double xa = xyz[3 * (ptrdiff_t) iat];
@@ -1708,25 +1742,26 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
   const double za = xyz[3 * (ptrdiff_t) iat + 2];
   const double rsas = vdwsa[iat];
   const double rg = rsas * gmax, rs2 = rsas * rsas, rs2x = 2.0 * rsas;
-  const ptrdiff_t c = nno + 8, gp = ngrid + 8;
+  const ptrdiff_t c = nno + 16, gp = ngrid + 16;
   double *restrict fx = dw, *restrict fy = fx + c, *restrict fz = fy + c;
   double *restrict fro = fz + c, *restrict fri = fro + c;
   double *restrict fvd = fri + c, *restrict fbd = fvd + c;
-  double *restrict ex = fbd + c, *restrict ey = ex + c, *restrict ez = ey + c;
-  double *restrict kb = ez + c, *restrict ko = kb + c, *restrict lbo = ko + c;
-  double *restrict bfx = lbo + c, *restrict bfy = bfx + c;
-  double *restrict bfz = bfy + c, *restrict bfro = bfz + c;
-  double *restrict qgx = bfro + c, *restrict qgy = qgx + gp;
-  double *restrict qgz = qgy + gp, *restrict mb = qgz + gp;
-  double *restrict ppx = mb + gp, *restrict ppy = ppx + gp;
+  double *restrict ppx = fbd + c, *restrict ppy = ppx + gp;
   double *restrict ppz = ppy + gp;
-  int *restrict fid = iw, *restrict bl = fid + c, *restrict rem = bl + c;
+  float *restrict kbf = (float *) (ppz + gp), *restrict exf = kbf + c;
+  float *restrict eyf = exf + c, *restrict ezf = eyf + c;
+  float *restrict thf = ezf + c;
+  float *restrict qgx = thf + c, *restrict qgy = qgx + gp;
+  float *restrict qgz = qgy + gp, *restrict mbf = qgz + gp;
+  uint64_t *restrict cand
+    = (uint64_t *) (ppz + gp + (5 * c + 4 * gp + 1) / 2);
+  int *restrict fid = iw, *restrict rem = fid + c;
 
-  /* The margin M of the approximate values.  Their difference from s - limit
-     of the Fortran loop comes from the rounding of the coordinates of the
-     point and of the differences (a few hundred units in the last place of
-     the largest coordinate, times the distances), and from |g|^2 - 1; M is
-     some thousand times that.  */
+  /* The margin M of the approximate values in double precision.  Their
+     difference from s - limit of the Fortran loop comes from the rounding
+     of the coordinates of the point and of the differences (a few hundred
+     units in the last place of the largest coordinate, times the
+     distances), and from |g|^2 - 1; M is some thousand times that.  */
   const double L = fabs (xa) + fabs (ya) + fabs (za) + 2.0 * rg + 30.0;
   const double M = 1e-12 * L * L + rs2 * gdev;
 
@@ -1749,22 +1784,41 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
   /* With d = a - x (a the atom, x the neighbour): s = |d + rsas g|^2 =
      |d|^2 + rsas^2 |g|^2 + 2 rsas g.d, so s - limit is about k + g.e with
      e = 2 rsas d and k = |d|^2 + rsas^2 - limit (kb for ri2, ko for ro2).
-     key: |d|^2 of a neighbour that can bury a point, else infinity.  */
+     Here k for ri2 and e in single precision, and S, the largest
+     |k| + gmax |e|_1.  key: |d|^2 of a neighbour that can bury a point, else
+     infinity.  */
   double *restrict key = fbd;
-  SIMD_LOOP
+  double smax = 0.0;
+  SIMD_LOOP_MAX (smax)
   for (int i = 0; i < nf; i++)
     {
       const double dx = xa - fx[i], dy = ya - fy[i], dz = za - fz[i];
       const double d2 = sqdist (dx, dy, dz);
-      ex[i] = rs2x * dx, ey[i] = rs2x * dy, ez[i] = rs2x * dz;
-      kb[i] = d2 + rs2 - fri[i];
-      ko[i] = d2 + rs2 - fro[i];
+      const double ex = rs2x * dx, ey = rs2x * dy, ez = rs2x * dz;
+      const double kb = d2 + rs2 - fri[i], ko = d2 + rs2 - fro[i];
+      exf[i] = (float) ex, eyf[i] = (float) ey, ezf[i] = (float) ez;
+      kbf[i] = (float) kb;
       key[i] = fbd[i] < 0.0 ? d2 : INFINITY;
+      const double ak = fabs (kb) > fabs (ko) ? fabs (kb) : fabs (ko);
+      const double s = ak + gmax * (fabs (ex) + fabs (ey) + fabs (ez));
+      smax = s > smax ? s : smax;
     }
+  /* The margin Mf of the approximate values in single precision.  k, e and
+     g rounded to single precision (relative error at most u = 2^-24 each)
+     and three roundings of the sums (six without fused multiply-adds) put
+     them less than 7 u S from k + g.e, so Mf = M + 10 u S.  Mf and the
+     thresholds of the outer limits, (ro2 - ri2) + Mf for the value with
+     ri2 (the same g.e), are rounded up (the factor 1 + 2^-20 before the
+     conversion).  */
+  const double Mf = M + 10.0 * 0x1p-24 * smax;
+  const float mfu = (float) (Mf * (1.0 + 0x1p-20));
+  SIMD_LOOP
+  for (int i = 0; i < nf; i++)
+    thf[i] = (float) (((fro[i] - fri[i]) + Mf) * (1.0 + 0x1p-20));
   /* Up to SA_NEAR near ones that can bury a point (which ones does not
      matter for the result): those within SA_R1 of the atom, then those
      within SA_R2, in list order.  The rest of the set buries nothing.  */
-  double bex[SA_NEAR], bey[SA_NEAR], bez[SA_NEAR], bkb[SA_NEAR];
+  float bex[SA_NEAR], bey[SA_NEAR], bez[SA_NEAR], bkb[SA_NEAR];
   int sel[SA_NEAR + 1];
   int nb = 0;
   for (int i = 0; i < nf && nb < SA_NEAR; i++)
@@ -1780,139 +1834,119 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
   for (int k = 0; k < nb; k++)
     {
       const int i = sel[k];
-      bex[k] = ex[i], bey[k] = ey[i], bez[k] = ez[i], bkb[k] = kb[i];
+      bex[k] = exf[i], bey[k] = eyf[i], bez[k] = ezf[i], bkb[k] = kbf[i];
     }
   for (int k = nb; k < SA_NEAR; k++)
-    bex[k] = bey[k] = bez[k] = 0.0, bkb[k] = 1e300;
+    bex[k] = bey[k] = bez[k] = 0.0f, bkb[k] = 3e38f;
 
-  /* Buried by a near one for sure (approximate value below -M)?  The
+  /* Buried by a near one for sure (approximate value below -Mf)?  The
      padding directions give values that are not a number, which pass no
      comparison (here and below).  */
-  const int ngp = (ngrid + 7) & ~7;
+  const int ngp = (ngrid + 15) & ~15;
   SIMD_LOOP
   for (int ip = 0; ip < ngp; ip++)
     {
-      const double gx = gxs[ip], gy = gys[ip], gz = gzs[ip];
-      double m = 1e300;
+      const float gx = gxf[ip], gy = gyf[ip], gz = gzf[ip];
+      float m = 3e38f;
       for (int k = 0; k < SA_NEAR; k++)
         {
-          const double t = SA_T (bkb[k], bex[k], bey[k], bez[k], gx, gy, gz);
+          const float t = SA_T (bkb[k], bex[k], bey[k], bez[k], gx, gy, gz);
           m = t < m ? t : m;
         }
-      mb[ip] = m;
+      mbf[ip] = m;
     }
-  /* the other points, padded to a multiple of 8 */
+  /* the other points, padded to a multiple of 16 */
   int nr;
 #if K_MULTI
   if (level == 2)
-    nr = sa_keep1_avx512 (ngrid, mb, -M, gxs, gys, gzs, rem, qgx, qgy, qgz);
+    nr = sa_keep1_avx512 (ngrid, mbf, -mfu, gxf, gyf, gzf, rem, qgx, qgy,
+                          qgz);
   else if (level == 1)
-    nr = sa_keep1_avx2 (ngrid, mb, -M, gxs, gys, gzs, rem, qgx, qgy, qgz);
+    nr = sa_keep1_avx2 (ngrid, mbf, -mfu, gxf, gyf, gzf, rem, qgx, qgy, qgz);
   else
 #endif
     {
       nr = 0;
       for (int ip = 0; ip < ngrid; ip++)
         {
-          rem[nr] = ip, qgx[nr] = gxs[ip], qgy[nr] = gys[ip];
-          qgz[nr] = gzs[ip];
-          nr += !(mb[ip] < -M);
+          rem[nr] = ip, qgx[nr] = gxf[ip], qgy[nr] = gyf[ip];
+          qgz[nr] = gzf[ip];
+          nr += !(mbf[ip] < -mfu);
         }
     }
-  int nrp = (nr + 7) & ~7;
+  const int nrp = (nr + 15) & ~15;
   for (int r = nr; r < nrp; r++)
     qgx[r] = qgy[r] = qgz[r] = NAN;
-  /* the smallest approximate value of all neighbours for them */
-  for (int r = 0; r < nrp; r++)
-    mb[r] = 1e300;
-  for (int i = 0; i < nf; i++)
-    {
-      const double kbi = kb[i], exi = ex[i], eyi = ey[i], ezi = ez[i];
-      SIMD_LOOP
-      for (int r = 0; r < nrp; r++)
-        {
-          const double t = SA_T (kbi, exi, eyi, ezi, qgx[r], qgy[r], qgz[r]);
-          mb[r] = t < mb[r] ? t : mb[r];
-        }
-    }
-  /* free for sure (above M), buried for sure (below -M); else the
+  /* For them the smallest approximate value of all neighbours, and the
+     neighbours that may come within the outer limit: a pair with s < ro2
+     has a value below (ro2 - ri2) + Mf; one at or above that has s >= ro2.
+     64 neighbours a word (nw words, nrp apart).  */
+  const int nw = (nf + 63) >> 6;
+  const struct sa_nbr nbr = { kbf, exf, eyf, ezf, thf, nf };
+#if K_MULTI
+  if (level == 2)
+    sa_pass2_avx512 (nrp, qgx, qgy, qgz, &nbr, mbf, cand);
+  else if (level == 1)
+    sa_pass2_avx2 (nrp, qgx, qgy, qgz, &nbr, mbf, cand);
+  else
+#endif
+    for (int r = 0; r < nrp; r++)
+      {
+        const float gx = qgx[r], gy = qgy[r], gz = qgz[r];
+        float m = INFINITY;
+        for (int w = 0; w < nw; w++)
+          {
+            uint64_t cw = 0;
+            const int i1 = 64 * w + 64 < nf ? 64 * w + 64 : nf;
+            for (int i = 64 * w; i < i1; i++)
+              {
+                const float t
+                  = SA_T (kbf[i], exf[i], eyf[i], ezf[i], gx, gy, gz);
+                m = t < m ? t : m;
+                cw |= t < thf[i] ? 1ull << (i & 63) : 0;
+              }
+            cand[(ptrdiff_t) w * nrp + r] = cw;
+          }
+        mbf[r] = m;
+      }
+  /* free for sure (above Mf), buried for sure (below -Mf); else the
      distances of the Fortran loop decide */
   const struct sa_atom at = { xa, ya, za, rsas, gxs, gys, gzs,
                               fx, fy, fz, fri, nf };
 #if K_MULTI
   if (level == 2)
-    nr = sa_keep2_avx512 (nr, mb, M, rem, qgx, qgy, qgz, &at);
+    nr = sa_keep2_avx512 (nr, nrp, nw, mbf, mfu, rem, cand, &at);
   else if (level == 1)
-    nr = sa_keep2_avx2 (nr, mb, M, rem, qgx, qgy, qgz, &at);
+    nr = sa_keep2_avx2 (nr, nrp, nw, mbf, mfu, rem, cand, &at);
   else
 #endif
     {
       int nfree = 0;
       for (int r = 0; r < nr; r++)
         {
-          const double m = mb[r];
-          int fr = m > M;
-          if (!fr && !(m < -M))
+          const float m = mbf[r];
+          int fr = m > mfu;
+          if (!fr && !(m < -mfu))
             fr = sa_exact_free (&at, rem[r]);
-          rem[nfree] = rem[r], qgx[nfree] = qgx[r], qgy[nfree] = qgy[r];
-          qgz[nfree] = qgz[r];
+          rem[nfree] = rem[r];
+          for (int w = 0; w < nw; w++)
+            cand[(ptrdiff_t) w * nrp + nfree] = cand[(ptrdiff_t) w * nrp + r];
           nfree += fr;
         }
       nr = nfree;
     }
-  nrp = (nr + 7) & ~7;
-  for (int r = nr; r < nrp; r++)
-    qgx[r] = qgy[r] = qgz[r] = NAN;
 
-  /* Outer limits.  The grid points of the free directions, as the Fortran
-     loop forms them.  The neighbours that may come within the outer limit
-     of a free point: not those for which a lower bound of the approximate
-     value over the box of the free directions is above 2 M (the rounding of
-     the bound is far below M), in list order (bl), padded to a multiple of
-     8 with coordinates that are not a number.  */
-  SIMD_LOOP
-  for (int r = 0; r < nrp; r++)
-    {
-      ppx[r] = xa + rsas * qgx[r];
-      ppy[r] = ya + rsas * qgy[r];
-      ppz[r] = za + rsas * qgz[r];
-    }
-  double gxl = INFINITY, gxh = -INFINITY, gyl = INFINITY, gyh = -INFINITY;
-  double gzl = INFINITY, gzh = -INFINITY;
-  for (int r = 0; r < nr; r++)
-    {
-      gxl = qgx[r] < gxl ? qgx[r] : gxl, gxh = qgx[r] > gxh ? qgx[r] : gxh;
-      gyl = qgy[r] < gyl ? qgy[r] : gyl, gyh = qgy[r] > gyh ? qgy[r] : gyh;
-      gzl = qgz[r] < gzl ? qgz[r] : gzl, gzh = qgz[r] > gzh ? qgz[r] : gzh;
-    }
-  SIMD_LOOP
-  for (int i = 0; i < nf; i++)
-    {
-      const double ax = gxl * ex[i], bx = gxh * ex[i];
-      const double ay = gyl * ey[i], by = gyh * ey[i];
-      const double az = gzl * ez[i], bz = gzh * ez[i];
-      lbo[i] = ko[i] + ((ax < bx ? ax : bx) + (ay < by ? ay : by)
-                        + (az < bz ? az : bz));
-    }
-  int nbx = 0;
-  for (int i = 0; i < nf; i++)
-    {
-      bl[nbx] = i;
-      bfx[nbx] = fx[i], bfy[nbx] = fy[i], bfz[nbx] = fz[i];
-      bfro[nbx] = fro[i];
-      nbx += !(lbo[i] > 2.0 * M);
-    }
-  const int nbxp = (nbx + 7) & ~7;
-  for (int k = nbx; k < nbxp; k++)
-    bfx[k] = bfy[k] = bfz[k] = NAN, bfro[k] = 0.0;
-
-  /* The pairs with s < ro2 (at most nbx * nr; and room for one number per
-     point, and for whole vectors past the last pair) */
-  const size_t mxh = (size_t) (nbx > 1 ? nbx : 1) * (size_t) nr + 16;
-  if (9 * mxh > sa_ndbuf)
+  /* The marked pairs of the free points (and room for one number per
+     point) */
+  int nh = 0;
+  for (int w = 0; w < nw; w++)
+    for (int r = 0; r < nr; r++)
+      nh += __builtin_popcountll (cand[(ptrdiff_t) w * nrp + r]);
+  const size_t mxh = (size_t) (nh > nr ? nh : nr) + 16;
+  if (10 * mxh > sa_ndbuf)
     {
       free (sa_dbuf);
-      sa_ndbuf = 9 * mxh > 2 * sa_ndbuf ? 9 * mxh : 2 * sa_ndbuf;
+      sa_ndbuf = 10 * mxh > 2 * sa_ndbuf ? 10 * mxh : 2 * sa_ndbuf;
       sa_dbuf = malloc (sa_ndbuf * sizeof (double));
       if (!sa_dbuf)
         abort ();
@@ -1930,41 +1964,55 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
   double *restrict hvd = ht2 + mxh, *restrict hsa = hvd + mxh;
   double *restrict hgx = hsa + mxh, *restrict hgy = hgx + mxh;
   double *restrict hgz = hgy + mxh;
+  uint64_t *restrict hin = (uint64_t *) (hgz + mxh);
   int *restrict hk = sa_ibuf, *restrict hr = hk + mxh;
-  int nh;
-#if K_MULTI
-  if (level == 2)
-    nh = sa_pairs_avx512 (nr, ppx, ppy, ppz, nbxp, bfx, bfy, bfz, bfro, hk,
-                          hr);
-  else if (level == 1)
-    nh = sa_pairs_avx2 (nr, ppx, ppy, ppz, nbxp, bfx, bfy, bfz, bfro, hk,
-                        hr);
-  else
-#endif
-    {
-      nh = 0;
-      for (int r = 0; r < nr; r++)
-        for (int k = 0; k < nbx; k++)
+
+  /* The marked pairs in order: point after point, within a point bit after
+     bit (list order).  The first two bits of a word are taken without a
+     branch: a step without a bit writes into the next free place and is not
+     counted.  */
+  int nc = 0;
+  for (int r = 0; r < nr; r++)
+    for (int w = 0; w < nw; w++)
+      {
+        uint64_t m = cand[(ptrdiff_t) w * nrp + r];
+        const int base = 64 * w;
+        hk[nc] = base + __builtin_ctzll (m | (1ull << 63)), hr[nc] = r;
+        nc += m != 0;
+        m &= m - 1;
+        hk[nc] = base + __builtin_ctzll (m | (1ull << 63)), hr[nc] = r;
+        nc += m != 0;
+        m &= m - 1;
+        while (m)
           {
-            const double tx = ppx[r] - bfx[k], ty = ppy[r] - bfy[k];
-            const double tz = ppz[r] - bfz[k];
-            hk[nh] = k, hr[nh] = r;
-            nh += sqdist (tx, ty, tz) < bfro[k];
+            hk[nc] = base + __builtin_ctzll (m), hr[nc] = r;
+            nc++;
+            m &= m - 1;
           }
+      }
+  /* Their difference vectors and squared distances as the Fortran loop
+     computes them (with the grid point it forms), whether within the outer
+     limit, radii, places in the gradient column.  */
+  for (int r = 0; r < nr; r++)
+    {
+      const int ip = rem[r];
+      ppx[r] = xa + rsas * gxs[ip];
+      ppy[r] = ya + rsas * gys[ip];
+      ppz[r] = za + rsas * gzs[ip];
     }
-  /* their difference vectors and squared distances (the same numbers
-     again), radii and places in the gradient column */
   for (int h = 0; h < nh; h++)
     {
-      const int k = hk[h], r = hr[h], i = bl[k];
-      const double tx = ppx[r] - bfx[k], ty = ppy[r] - bfy[k];
-      const double tz = ppz[r] - bfz[k];
-      htx[h] = tx, hty[h] = ty, htz[h] = tz, ht2[h] = sqdist (tx, ty, tz);
+      const int i = hk[h], r = hr[h];
+      const double tx = ppx[r] - fx[i], ty = ppy[r] - fy[i];
+      const double tz = ppz[r] - fz[i];
+      const double t2 = sqdist (tx, ty, tz);
+      htx[h] = tx, hty[h] = ty, htz[h] = tz, ht2[h] = t2;
       hvd[h] = fvd[i];
+      hin[h] = t2 < fro[i] ? ~(uint64_t) 0 : 0;
       hk[h] = 3 * fid[i];
     }
   /* their factors and derivative terms (the expressions of the Fortran
-     loop) */
+     loop); the factor 1 for those not within the outer limit */
   SIMD_LOOP
   for (int h = 0; h < nh; h++)
     {
@@ -1974,16 +2022,17 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
       double dsasaij = ah1 + 3.0 * ah3uj2;
       const double sasaij = ah0 + (ah1 + ah3uj2) * uj;
       dsasaij = dsasaij / (sasaij * sqtj);
-      hsa[h] = sasaij;
+      hsa[h] = hin[h] ? sasaij : 1.0;
       hgx[h] = dsasaij * htx[h], hgy[h] = dsasaij * hty[h];
       hgz[h] = dsasaij * htz[h];
     }
   /* The product of every point, factor after factor in that order; its
      weight; whether it counts (product above tolsesp).  A point that does
-     not count adds +0.0 to every sum below, which changes none of them (a
-     sum that starts at +0.0 is never -0.0).  */
-  double *restrict sp = htx, *restrict wz = hty;
-  uint64_t *restrict okm = (uint64_t *) htz;
+     not count, and a pair not within the outer limit, add +0.0 to every sum
+     below, which changes none of them (a sum that starts at +0.0 is never
+     -0.0).  */
+  double *sp = htx, *wz = hty; /* (free again) */
+  uint64_t *okm = (uint64_t *) htz;
   for (int r = 0; r < nr; r++)
     sp[r] = 1.0;
   for (int h = 0; h < nh; h++)
@@ -1993,34 +2042,53 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
       wz[r] = angw[rem[r]] * wr * sp[r];
       okm[r] = sp[r] > tolsesp ? ~(uint64_t) 0 : 0;
     }
-  double sasai = 0.0;
-  for (int r = 0; r < nr; r++)
-    {
-      uint64_t u;
-      double w;
-      memcpy (&u, &wz[r], 8);
-      u &= okm[r];
-      memcpy (&w, &u, 8);
-      sasai = sasai + w;
-    }
-  /* The gradient column as the Fortran loop forms it.  The column of the
-     atom itself is summed in registers (no neighbour is the atom itself).  */
+  /* The surface (a sum over the points) and the gradient column (sums over
+     the pairs) as the Fortran loop forms them, in one loop so that the two
+     chains of additions overlap.  The column of the atom itself is summed in
+     registers (no neighbour is the atom itself).  */
   memset (grads, 0, 3 * (size_t) nat * sizeof (double));
-  double ga0 = 0.0, ga1 = 0.0, ga2 = 0.0;
-  for (int h = 0; h < nh; h++)
+  double sasai = 0.0, ga0 = 0.0, ga1 = 0.0, ga2 = 0.0;
+  const int nboth = nh < nr ? nh : nr;
+#define SA_SUM(r_)                                                            \
+  do                                                                          \
+    {                                                                         \
+      uint64_t u_;                                                            \
+      double w_;                                                              \
+      memcpy (&u_, &wz[r_], 8);                                               \
+      u_ &= okm[r_];                                                          \
+      memcpy (&w_, &u_, 8);                                                   \
+      sasai = sasai + w_;                                                     \
+    }                                                                         \
+  while (0)
+#define SA_GRAD(h_)                                                           \
+  do                                                                          \
+    {                                                                         \
+      const int r_ = hr[h_];                                                  \
+      const double w_ = wz[r_];                                               \
+      const uint64_t m_ = okm[r_] & hin[h_];                                  \
+      double drx_ = w_ * hgx[h_], dry_ = w_ * hgy[h_], drz_ = w_ * hgz[h_];   \
+      uint64_t ux_, uy_, uz_;                                                 \
+      memcpy (&ux_, &drx_, 8), memcpy (&uy_, &dry_, 8);                       \
+      memcpy (&uz_, &drz_, 8);                                                \
+      ux_ &= m_, uy_ &= m_, uz_ &= m_;                                        \
+      memcpy (&drx_, &ux_, 8), memcpy (&dry_, &uy_, 8);                       \
+      memcpy (&drz_, &uz_, 8);                                                \
+      const ptrdiff_t j_ = hk[h_];                                            \
+      ga0 += drx_, ga1 += dry_, ga2 += drz_;                                  \
+      grads[j_] -= drx_, grads[j_ + 1] -= dry_, grads[j_ + 2] -= drz_;        \
+    }                                                                         \
+  while (0)
+  for (int h = 0; h < nboth; h++)
     {
-      const int r = hr[h];
-      const double w = wz[r];
-      const uint64_t m = okm[r];
-      double drx = w * hgx[h], dry = w * hgy[h], drz = w * hgz[h];
-      uint64_t ux, uy, uz;
-      memcpy (&ux, &drx, 8), memcpy (&uy, &dry, 8), memcpy (&uz, &drz, 8);
-      ux &= m, uy &= m, uz &= m;
-      memcpy (&drx, &ux, 8), memcpy (&dry, &uy, 8), memcpy (&drz, &uz, 8);
-      const ptrdiff_t j = hk[h];
-      ga0 += drx, ga1 += dry, ga2 += drz;
-      grads[j] -= drx, grads[j + 1] -= dry, grads[j + 2] -= drz;
+      SA_SUM (h);
+      SA_GRAD (h);
     }
+  for (int r = nboth; r < nr; r++)
+    SA_SUM (r);
+  for (int h = nboth; h < nh; h++)
+    SA_GRAD (h);
+#undef SA_SUM
+#undef SA_GRAD
   grads[3 * (ptrdiff_t) iat] = ga0;
   grads[3 * (ptrdiff_t) iat + 1] = ga1;
   grads[3 * (ptrdiff_t) iat + 2] = ga2;
@@ -2521,11 +2589,12 @@ gbhb_body (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
 #define P_NUMSA                                                               \
   (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,          \
    cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys, cdp gzs,        \
-   cdp angw, double gmax, double gdev, double ah0, double ah1, double ah3,    \
-   double tolsesp, dp dw, int *restrict iw, dp grads)
+   const float *restrict gxf, const float *restrict gyf,                      \
+   const float *restrict gzf, cdp angw, double gmax, double gdev, double ah0, \
+   double ah1, double ah3, double tolsesp, dp dw, int *restrict iw, dp grads)
 #define A_NUMSA(f)                                                            \
   (iat, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr, ngrid, gxs, gys, gzs, \
-   angw, gmax, gdev, ah0, ah1, ah3, tolsesp, dw, iw, grads, f)
+   gxf, gyf, gzf, angw, gmax, gdev, ah0, ah1, ah3, tolsesp, dw, iw, grads, f)
 #define P_GBNN                                                                \
   (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, double srcut2,             \
    int *restrict nnsas, int *restrict nnlists, dp d2)
@@ -2810,8 +2879,10 @@ gfnff_k_bonded (void)
 double
 gfnff_k_numsa (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa,
                cdp trj2, cdp rout, cdp rin, double wr, int ngrid, cdp gxs,
-               cdp gys, cdp gzs, cdp angw, double gmax, double gdev,
-               double ah0, double ah1, double ah3, double tolsesp, dp grads)
+               cdp gys, cdp gzs, const float *restrict gxf,
+               const float *restrict gyf, const float *restrict gzf,
+               cdp angw, double gmax, double gdev, double ah0, double ah1,
+               double ah3, double tolsesp, dp grads)
 {
   enum { ND = 6144, NI = 1536 };
   double dbuf[ND];
@@ -2823,8 +2894,8 @@ gfnff_k_numsa (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa,
     abort ();
   const double s
     = K->numsa (iat - 1, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr,
-                ngrid, gxs, gys, gzs, angw, gmax, gdev, ah0, ah1, ah3,
-                tolsesp, dw, iw, grads);
+                ngrid, gxs, gys, gzs, gxf, gyf, gzf, angw, gmax, gdev, ah0,
+                ah1, ah3, tolsesp, dw, iw, grads);
   if (dw != dbuf)
     free (dw);
   if (iw != ibuf)

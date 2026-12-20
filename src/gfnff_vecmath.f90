@@ -18,7 +18,7 @@
 !> (gfnff_kernels.c: the terms of one atom with its partners, compiled for several
 !> instruction sets with the same arithmetic per element; see there).
 module gfnff_vecmath
-  use iso_c_binding,only:c_int,c_double
+  use iso_c_binding,only:c_int,c_double,c_float
   implicit none
   private
   public :: gfnff_vexp,gfnff_vexp_kind
@@ -246,14 +246,16 @@ module gfnff_vecmath
     !> gradient column dsdrt(:,:,iat), with the numbers of the loop over grid points
     !> in gbsa/sasa.f90 (compute_numsa, compute_w_sp). nnl(1:nno): the neighbours of
     !> the atom; rout, rin: sqrt of trj2(2,:) and trj2(1,:); gxs, gys, gzs: the
-    !> directions of the angular grid, padded with NaN up to a multiple of 8 elements;
-    !> gmax the largest length of one, gdev the largest deviation of its square from 1.
-    function gfnff_k_numsa(iat,nat,nno,nnl,xyz,vdwsa,trj2,rout,rin,wr,ngrid,gxs,gys,gzs,angw,gmax, &
-       &                   gdev,ah0,ah1,ah3,tolsesp,grads) bind(C,name="gfnff_k_numsa") result(sasai)
-      import :: c_int,c_double
+    !> directions of the angular grid, and gxf, gyf, gzf the same in single precision,
+    !> both padded with NaN up to a multiple of 16 elements; gmax the largest length of
+    !> one, gdev the largest deviation of its square from 1.
+    function gfnff_k_numsa(iat,nat,nno,nnl,xyz,vdwsa,trj2,rout,rin,wr,ngrid,gxs,gys,gzs,gxf,gyf,gzf, &
+       &                   angw,gmax,gdev,ah0,ah1,ah3,tolsesp,grads) bind(C,name="gfnff_k_numsa") result(sasai)
+      import :: c_int,c_double,c_float
       integer(c_int),value :: iat,nat,nno,ngrid
       integer(c_int),intent(in) :: nnl(*)
       real(c_double),intent(in) :: xyz(*),vdwsa(*),trj2(*),rout(*),rin(*),gxs(*),gys(*),gzs(*),angw(*)
+      real(c_float),intent(in) :: gxf(*),gyf(*),gzf(*)
       real(c_double),value :: wr,gmax,gdev,ah0,ah1,ah3,tolsesp
       real(c_double),intent(inout) :: grads(*)
       real(c_double) :: sasai
