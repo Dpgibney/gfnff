@@ -311,6 +311,7 @@ hb_pairs_body (int nab, cip ab, int nh, cip h, cdp xyz, cip bpair, double thr1,
   *n2 = tot2;
 }
 
+
 /* ------------------------------------------------------------------------- */
 /* Non-bonded repulsion of atom i with the partners j = 0..m-1 as they are
    stored (none is left out): t16 = rab**1.5, t8 = t16*alp,
@@ -2913,6 +2914,672 @@ gbv_brdr_body (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
 }
 
 /* ------------------------------------------------------------------------- */
+/* Hydrogen-bond terms A-H...B of the first list (abhgfnff_eg1 in
+   gfnff_engrad.F90), HB1_MAX entries at most per call: hbl holds A, B and H
+   of each entry (numbers from 1), rad the radius of every element, srab the
+   distances of all pairs (packed lower triangle), q the charge factors of
+   every atom (as H, then as A or B), hbbas and hbaci the basicity and
+   acidity of every atom.  The gradients are added to g and the energies to
+   *ehb, entry after entry, as the loop in gfnff_eg adds what the routine
+   returns.
+   Most entries leave that routine at its first test (the out-of-line
+   damping, expo > 15) with zero energy and gradient; here they add nothing,
+   which is the same where the sums cannot be -0 (in gfnff_eg they are the
+   copies of an OpenMP reduction, which start at +0).  The terms of the
+   others are computed side by side, every value with the operations of the
+   routine in its order and without fused multiply-adds, so it is the same
+   number; the exponentials are those of gfnff_vexp, the values of exp().
+   For hbalp = 6, GFN-FF's value (hbpow is then three multiplications).
+   Returns the number of entries that passed the test.  */
+
+#define HB1_MAX 256
+/* the terms of the entries that pass are computed HB1_CH at a time */
+#define HB1_CH 32
+
+/* lin(i,j) of the packed lower triangle, from 0, for atom numbers from 1 */
+ALWAYS_INLINE ptrdiff_t
+hb_lina (ptrdiff_t i, ptrdiff_t j)
+{
+  const ptrdiff_t mx = i > j ? i : j, mn = i > j ? j : i;
+  return mn - 1 + (mx * (mx - 1)) / 2;
+}
+
+#if K_MULTI
+/* The test of hb1_body for 8 entries at a time (the last ones masked): the
+   numbers of the entries that pass and their rab, rah, rbh, radab and expo,
+   one after the other.  The vector stores write whole vectors: up to 7
+   elements past the last one kept (the arrays have room for that).  */
+K_AVX512 static int
+hb1_test_avx512 (int n, cip hbl, cip at, cdp rad, cdp srab, double hbacut,
+                 int *restrict idx, dp prab, dp prah, dp prbh, dp pradab,
+                 dp pex)
+{
+  /* A, B and H of 8 entries from 24 numbers: z holds the first 16, y the
+     last 8 (as elements 16..23 of the pair) */
+  const __m512i pab = _mm512_setr_epi32 (0, 3, 6, 9, 12, 15, 18, 21, 1, 4, 7,
+                                         10, 13, 16, 19, 22);
+  const __m512i ph = _mm512_setr_epi32 (2, 5, 8, 11, 14, 17, 20, 23, 0, 0, 0,
+                                        0, 0, 0, 0, 0);
+  const __m256i iota = _mm256_setr_epi32 (1, 2, 3, 4, 5, 6, 7, 8);
+  const __m256i one = _mm256_set1_epi32 (1);
+  const __m512d vcut = _mm512_set1_pd (hbacut);
+  const __m512d tiny = _mm512_set1_pd (1.0e-12), v1 = _mm512_set1_pd (1.0);
+  const __m512d v15 = _mm512_set1_pd (15.0);
+  int m = 0;
+  for (int t = 0; t < n; t += 8)
+    {
+      const int k = n - t < 8 ? n - t : 8;
+      const __mmask8 valid = (__mmask8) ((1u << k) - 1);
+      const int nz = 3 * k < 16 ? 3 * k : 16, ny = 3 * k - nz;
+      const __m512i z = _mm512_maskz_loadu_epi32 (
+        (__mmask16) ((1u << nz) - 1), hbl + 3 * (ptrdiff_t) t);
+      const __m512i y = _mm512_castsi256_si512 (_mm256_maskz_loadu_epi32 (
+        (__mmask8) ((1u << ny) - 1), hbl + 3 * (ptrdiff_t) t + 16));
+      const __m512i ab = _mm512_permutex2var_epi32 (z, pab, y);
+      const __m256i a = _mm512_castsi512_si256 (ab);
+      const __m256i b = _mm512_extracti64x4_epi64 (ab, 1);
+      const __m256i h = _mm512_castsi512_si256 (_mm512_permutex2var_epi32 (z, ph, y));
+#define HB_LINA8(i, j)                                                        \
+  _mm256_add_epi32 (                                                          \
+    _mm256_sub_epi32 (_mm256_min_epi32 (i, j), one),                          \
+    _mm256_srli_epi32 (                                                       \
+      _mm256_mullo_epi32 (_mm256_max_epi32 (i, j),                            \
+                          _mm256_sub_epi32 (_mm256_max_epi32 (i, j), one)),   \
+      1))
+      const __m512d zero = _mm512_setzero_pd ();
+      const __m512d rab = _mm512_mask_i32gather_pd (zero, valid, HB_LINA8 (a, b), srab, 8);
+      const __m512d rah = _mm512_mask_i32gather_pd (zero, valid, HB_LINA8 (a, h), srab, 8);
+      const __m512d rbh = _mm512_mask_i32gather_pd (zero, valid, HB_LINA8 (b, h), srab, 8);
+#undef HB_LINA8
+      const __m256i ea = _mm256_mmask_i32gather_epi32 (_mm256_setzero_si256 (), valid,
+                                                       _mm256_sub_epi32 (a, one), at, 4);
+      const __m256i eb = _mm256_mmask_i32gather_epi32 (_mm256_setzero_si256 (), valid,
+                                                       _mm256_sub_epi32 (b, one), at, 4);
+      const __m512d radab = _mm512_add_pd (
+        _mm512_mask_i32gather_pd (zero, valid, _mm256_sub_epi32 (ea, one), rad, 8),
+        _mm512_mask_i32gather_pd (zero, valid, _mm256_sub_epi32 (eb, one), rad, 8));
+      const __m512d rahprbh = _mm512_add_pd (_mm512_add_pd (rah, rbh), tiny);
+      const __m512d expo = _mm512_mul_pd (
+        _mm512_div_pd (vcut, radab),
+        _mm512_sub_pd (_mm512_div_pd (rahprbh, rab), v1));
+      /* expo > 15 leaves (a NaN does not) */
+      const __mmask8 keep = _mm512_mask_cmp_pd_mask (valid, expo, v15, _CMP_NGT_UQ);
+      _mm256_storeu_si256 ((__m256i *) (idx + m),
+                           _mm256_maskz_compress_epi32 (
+                             keep, _mm256_add_epi32 (_mm256_set1_epi32 (t), iota)));
+      _mm512_storeu_pd (prab + m, _mm512_maskz_compress_pd (keep, rab));
+      _mm512_storeu_pd (prah + m, _mm512_maskz_compress_pd (keep, rah));
+      _mm512_storeu_pd (prbh + m, _mm512_maskz_compress_pd (keep, rbh));
+      _mm512_storeu_pd (pradab + m, _mm512_maskz_compress_pd (keep, radab));
+      _mm512_storeu_pd (pex + m, _mm512_maskz_compress_pd (keep, expo));
+      m += __builtin_popcount (keep);
+    }
+  return m;
+}
+#endif
+
+ALWAYS_INLINE int
+hb1_body (int n, cip hbl, cip at, cdp rad, cdp srab, cdp xyz, cdp q,
+          cdp hbbas, cdp hbaci, double hbacut, double hblongcut,
+          double hbscut, dp g, double *restrict ehb, int v)
+{
+  /* the entries that pass the test, and their rab, rah, rbh, radab, expo
+     (room for 8 more: see hb1_test_avx512) */
+  double prab[HB1_MAX + 8], prah[HB1_MAX + 8], prbh[HB1_MAX + 8];
+  double pradab[HB1_MAX + 8], pex[HB1_MAX + 8];
+  int pidx[HB1_MAX + 8];
+  int m = 0;
+#if K_MULTI
+  if (v == 2)
+    m = hb1_test_avx512 (n, hbl, at, rad, srab, hbacut, pidx, prab, prah,
+                         prbh, pradab, pex);
+  else
+#endif
+    {
+      double rab[HB1_MAX], rah[HB1_MAX], rbh[HB1_MAX], radab[HB1_MAX];
+      double ex[HB1_MAX];
+      /* the three distances and the sum of the radii (scalar loads: faster
+         than vector gathers here) */
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 14
+#pragma GCC novector
+#endif
+      for (int t = 0; t < n; t++)
+        {
+          const ptrdiff_t a = hbl[3 * t], b = hbl[3 * t + 1];
+          const ptrdiff_t h = hbl[3 * t + 2];
+          rab[t] = srab[hb_lina (a, b)];
+          rah[t] = srab[hb_lina (a, h)];
+          rbh[t] = srab[hb_lina (b, h)];
+          radab[t] = rad[at[a - 1] - 1] + rad[at[b - 1] - 1];
+        }
+      SIMD_LOOP
+      for (int t = 0; t < n; t++)
+        {
+          const double rahprbh = (rah[t] + rbh[t]) + 1.0e-12;
+          ex[t] = (hbacut / radab[t]) * (rahprbh / rab[t] - 1.0);
+        }
+      /* the entries that pass (a NaN passes, as there), in their order */
+      for (int t = 0; t < n; t++)
+        {
+          pidx[m] = t + 1;
+          m += !(ex[t] > 15.0);
+        }
+      for (int p = 0; p < m; p++)
+        {
+          const int t = pidx[p] - 1;
+          prab[p] = rab[t], prah[p] = rah[t], prbh[p] = rbh[t];
+          pradab[p] = radab[t], pex[p] = ex[t];
+        }
+    }
+
+  double esum = *ehb;
+  for (int o = 0; o < m; o += HB1_CH)
+    {
+      const int c = m - o < HB1_CH ? m - o : HB1_CH;
+      double er[HB1_CH];
+      double xa[HB1_CH], ya[HB1_CH], za[HB1_CH];
+      double xb[HB1_CH], yb[HB1_CH], zb[HB1_CH];
+      double xh[HB1_CH], yh[HB1_CH], zh[HB1_CH];
+      double qh[HB1_CH], qa[HB1_CH], qb[HB1_CH];
+      double ca1[HB1_CH], cb1[HB1_CH], ca2[HB1_CH], cb2[HB1_CH];
+      /* what the terms need, side by side */
+      for (int p = 0; p < c; p++)
+        {
+          const int t = pidx[o + p] - 1;
+          const ptrdiff_t a = hbl[3 * t] - 1, b = hbl[3 * t + 1] - 1;
+          const ptrdiff_t h = hbl[3 * t + 2] - 1;
+          er[p] = pex[o + p];
+          xa[p] = xyz[3 * a], ya[p] = xyz[3 * a + 1], za[p] = xyz[3 * a + 2];
+          xb[p] = xyz[3 * b], yb[p] = xyz[3 * b + 1], zb[p] = xyz[3 * b + 2];
+          xh[p] = xyz[3 * h], yh[p] = xyz[3 * h + 1], zh[p] = xyz[3 * h + 2];
+          qh[p] = q[2 * h], qa[p] = q[2 * a + 1], qb[p] = q[2 * b + 1];
+          ca1[p] = hbbas[a], cb1[p] = hbbas[b];
+          ca2[p] = hbaci[a], cb2[p] = hbaci[b];
+        }
+      gfnff_vexp (c, er);
+      cdp rab = prab + o, rah = prah + o, rbh = prbh + o;
+      cdp radab = pradab + o, ex = pex + o;
+      double eo[HB1_CH], go[9][HB1_CH];
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        {
+          const double rabp = rab[p], rahp = rah[p], rbhp = rbh[p];
+          const double rahprbh = (rahp + rbhp) + 1.0e-12;
+          const double expo = ex[p], ratio2 = er[p];
+          const double drabx = xa[p] - xb[p], draby = ya[p] - yb[p];
+          const double drabz = za[p] - zb[p];
+          const double rab2 = sqdist (drabx, draby, drabz);
+          const double drahx = xa[p] - xh[p], drahy = ya[p] - yh[p];
+          const double drahz = za[p] - zh[p];
+          const double rah2 = sqdist (drahx, drahy, drahz);
+          const double drbhx = xb[p] - xh[p], drbhy = yb[p] - yh[p];
+          const double drbhz = zb[p] - zh[p];
+          const double rbh2 = sqdist (drbhx, drbhy, drbhz);
+          /* out-of-line, long and short damping */
+          const double outl = 2.0 / (1.0 + ratio2);
+          const double x1 = rab2 / hblongcut, y1 = x1 * x1;
+          const double ratio1 = (y1 * y1) * y1;
+          const double dampl = 1.0 / (1.0 + ratio1);
+          const double shortcut = hbscut * radab[p];
+          const double x3 = shortcut / rab2, y3 = x3 * x3;
+          const double ratio3 = (y3 * y3) * y3;
+          const double damps = 1.0 / (1.0 + ratio3);
+          const double damp = damps * dampl;
+          const double rdamp = (damp / rab2) / rabp;
+          /* donor-acceptor term */
+          const double rah4 = rah2 * rah2, rbh4 = rbh2 * rbh2;
+          const double denom = 1.0 / (rah4 + rbh4);
+          const double caa = qa[p] * ca1[p], cbb = qb[p] * cb1[p];
+          const double qhoutl = qh[p] * outl;
+          const double bas = ((caa * rah4) + (cbb * rbh4)) * denom;
+          const double aci = ((cb2[p] * rah4) + (ca2[p] * rbh4)) * denom;
+          const double rterm = -((aci * rdamp) * qhoutl);
+          const double aterm = -(((aci * bas) * rdamp) * qh[p]);
+          const double sterm = -((rdamp * bas) * qhoutl);
+          const double dterm = -((aci * bas) * qhoutl);
+          const double tmp = (denom * denom) * 4.0;
+          const double dd24a = (rah2 * rbh4) * tmp;
+          const double dd24b = (rbh2 * rah4) * tmp;
+          /* donor-acceptor part: bas */
+          double gi = ((caa - cbb) * dd24a) * rterm;
+          double gax = gi * drahx, gay = gi * drahy, gaz = gi * drahz;
+          gi = ((cbb - caa) * dd24b) * rterm;
+          double gbx = gi * drbhx, gby = gi * drbhy, gbz = gi * drbhz;
+          double ghx = -gax - gbx, ghy = -gay - gby, ghz = -gaz - gbz;
+          /* donor-acceptor part: aci */
+          gi = (cb2[p] - ca2[p]) * dd24a;
+          double dgax = (gi * drahx) * sterm, dgay = (gi * drahy) * sterm;
+          double dgaz = (gi * drahz) * sterm;
+          gax = gax + dgax, gay = gay + dgay, gaz = gaz + dgaz;
+          gi = (ca2[p] - cb2[p]) * dd24b;
+          double dgbx = (gi * drbhx) * sterm, dgby = (gi * drbhy) * sterm;
+          double dgbz = (gi * drbhz) * sterm;
+          gbx = gbx + dgbx, gby = gby + dgby, gbz = gbz + dgbz;
+          ghx = ghx + (-dgax - dgbx), ghy = ghy + (-dgay - dgby);
+          ghz = ghz + (-dgaz - dgbz);
+          /* damping part rab (2*hbalp = 12) */
+          gi = (rdamp
+                * ((-((12.0 * ratio1) / (1.0 + ratio1))
+                    + ((12.0 * ratio3) / (1.0 + ratio3)))
+                   - 3.0))
+               / rab2;
+          double dgx = (gi * drabx) * dterm, dgy = (gi * draby) * dterm;
+          double dgz = (gi * drabz) * dterm;
+          gax = gax + dgx, gay = gay + dgy, gaz = gaz + dgz;
+          gbx = gbx - dgx, gby = gby - dgy, gbz = gbz - dgz;
+          /* out-of-line term: rab */
+          const double opr = 1.0 + ratio2;
+          gi = (((((((aterm * 2.0) * ratio2) * expo) * rahprbh) / (opr * opr))
+                 / (rahprbh - rabp))
+                / rab2);
+          dgx = gi * drabx, dgy = gi * draby, dgz = gi * drabz;
+          gax = gax + dgx, gay = gay + dgy, gaz = gaz + dgz;
+          gbx = gbx - dgx, gby = gby - dgy, gbz = gbz - dgz;
+          /* out-of-line term: rah, rbh */
+          const double t2
+            = -(((((2.0 * aterm) * ratio2) * expo) / (opr * opr)) / (rahprbh - rabp));
+          dgax = (drahx * t2) / rahp, dgay = (drahy * t2) / rahp;
+          dgaz = (drahz * t2) / rahp;
+          gax = gax + dgax, gay = gay + dgay, gaz = gaz + dgaz;
+          dgbx = (drbhx * t2) / rbhp, dgby = (drbhy * t2) / rbhp;
+          dgbz = (drbhz * t2) / rbhp;
+          gbx = gbx + dgbx, gby = gby + dgby, gbz = gbz + dgbz;
+          ghx = ghx + (-dgax - dgbx), ghy = ghy + (-dgay - dgby);
+          ghz = ghz + (-dgaz - dgbz);
+          eo[p] = bas * rterm;
+          go[0][p] = gax, go[1][p] = gay, go[2][p] = gaz;
+          go[3][p] = gbx, go[4][p] = gby, go[5][p] = gbz;
+          go[6][p] = ghx, go[7][p] = ghy, go[8][p] = ghz;
+        }
+      /* added term after term, in the order of the entries (as the loop in
+         gfnff_eg adds what abhgfnff_eg1 returns) */
+      for (int p = 0; p < c; p++)
+        {
+          const int t = pidx[o + p] - 1;
+          const ptrdiff_t a = 3 * (ptrdiff_t) (hbl[3 * t] - 1);
+          const ptrdiff_t b = 3 * (ptrdiff_t) (hbl[3 * t + 1] - 1);
+          const ptrdiff_t h = 3 * (ptrdiff_t) (hbl[3 * t + 2] - 1);
+          g[a] = g[a] + go[0][p], g[a + 1] = g[a + 1] + go[1][p];
+          g[a + 2] = g[a + 2] + go[2][p];
+          g[b] = g[b] + go[3][p], g[b + 1] = g[b + 1] + go[4][p];
+          g[b + 2] = g[b + 2] + go[5][p];
+          g[h] = g[h] + go[6][p], g[h + 1] = g[h + 1] + go[7][p];
+          g[h + 2] = g[h + 2] + go[8][p];
+          esum = esum + eo[p];
+        }
+    }
+  *ehb = esum;
+  return m;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Hydrogen-bond terms of the second list (the loop over nlist%hblist2 in
+   gfnff_eg): hbl holds A, B and H of n entries (numbers from 1), nb the
+   neighbour lists of the atoms (20 numbers per atom, the last one their
+   number).  The default term of that loop (abhgfnff_eg2new: not a carbonyl
+   or nitro oxygen and not an aromatic nitrogen with two neighbours as B) is
+   computed here for the entries whose B has at most HB2_NBMAX neighbours:
+   st(i) = 1 for those that leave the routine at its first test (expo > 15:
+   no energy and gradient), st(i) = 2 for the others, with the energy in
+   e(i) and in g(:,i) the gradient of A, B, H and of the neighbours of B in
+   their order (x, y, z each, HB2_LD numbers per entry), as the routine
+   forms them (every value with its operations in its order, no fused
+   multiply-adds).  st(i) = 0: the entry is left to the loop, also every
+   entry whose B has nbb neighbours with bit nbb of nbok not set.  For
+   hbalp = 6.
+
+   The exponentials are those the routine gets from the default build
+   (gfortran -O2 without -march, with glibc's math-vector-fortran.h, which
+   gfortran reads by default): exp(expo) from exp() (here gfnff_vexp, the
+   same values), and the loop over the neighbours of B is vector code that
+   takes exp(-expo_nb) of the neighbours two at a time from glibc's vector
+   exponential _ZGVbN2v_exp (whose last bit can differ from exp()) and that
+   of the last one of an odd number from exp().  The values of
+   _ZGVbN2v_exp do not depend on which numbers share a call (no lane uses
+   another; a lane outside its range is recomputed by exp()), so here the
+   numbers of one neighbour of two entries share one.  Other builds (other
+   flags or compilers) can form these values otherwise: the loop in
+   gfnff_engrad.F90 therefore compares the results of each number of
+   neighbours with those of the routine once before it uses them.  Without
+   glibc on x86-64 st(i) = 0 for all entries.  */
+
+#define HB2_NBMAX 4
+#define HB2_LD (3 * (3 + HB2_NBMAX))
+#define HB2_CH 32
+
+#if K_MULTI && defined(__GLIBC__)
+#define HB2_ON 1
+extern __m128d _ZGVbN2v_exp (__m128d);
+
+/* x[0..m) = _ZGVbN2v_exp of x, two numbers at a time (x[m] = 0 is added
+   for an odd m; x has room for it).  */
+static void
+hb2_mvexp (int m, double *x)
+{
+  if (m & 1)
+    x[m++] = 0.0;
+  for (int p = 0; p < m; p += 2)
+    _mm_storeu_pd (x + p, _ZGVbN2v_exp (_mm_loadu_pd (x + p)));
+}
+#else
+#define HB2_ON 0
+#endif
+
+/* The terms of c entries (ent) whose B has K neighbours (see hb2_body).
+   Every step is a loop over the entries, the steps of the neighbours one
+   loop per neighbour, each entry with the operations of the routine in its
+   order.  */
+ALWAYS_INLINE void
+hb2_terms (const int K, int c, const int *restrict ent, cip hbl, cip at,
+           cdp rad, cdp srab, cdp xyz, cdp q, cdp hbbas, cdp hbaci, cip nb,
+           double hbacut, double hblongcut, double hbscut, double hbnbcut,
+           double hbabmix, double xhaci, dp e, dp g)
+{
+  double xa[HB2_CH], ya[HB2_CH], za[HB2_CH], xb[HB2_CH], yb[HB2_CH];
+  double zb[HB2_CH], xh[HB2_CH], yh[HB2_CH], zh[HB2_CH];
+  double xn[HB2_NBMAX][HB2_CH], yn[HB2_NBMAX][HB2_CH], zn[HB2_NBMAX][HB2_CH];
+  double qh[HB2_CH], qa[HB2_CH], qb[HB2_CH], ca2[HB2_CH], cb1[HB2_CH];
+  double cut[HB2_CH], vrab[HB2_CH], vrah[HB2_CH], vrbh[HB2_CH];
+  double vradab[HB2_CH], vex[HB2_CH], er[HB2_CH];
+  double ranb[HB2_NBMAX][HB2_CH], rbnb[HB2_NBMAX][HB2_CH];
+  double rnb[HB2_NBMAX][HB2_CH], exnb[HB2_NBMAX][HB2_CH];
+  double ernb[HB2_NBMAX][HB2_CH + 1], onb[HB2_NBMAX][HB2_CH];
+  double pnb[HB2_NBMAX][HB2_CH], t2[HB2_NBMAX][HB2_CH], otot[HB2_CH];
+  double vrab2[HB2_CH], nbt[HB2_CH], drx[HB2_CH], dry[HB2_CH], drz[HB2_CH];
+  double eo[HB2_CH], go[HB2_LD][HB2_CH];
+  const double p_bh = 1.0 + hbabmix, p_ab = -hbabmix;
+
+  for (int p = 0; p < c; p++)
+    {
+      const int t = ent[p];
+      const ptrdiff_t a1 = hbl[3 * t], b1 = hbl[3 * t + 1];
+      const ptrdiff_t h1 = hbl[3 * t + 2];
+      const ptrdiff_t a = a1 - 1, b = b1 - 1, h = h1 - 1;
+      xa[p] = xyz[3 * a], ya[p] = xyz[3 * a + 1], za[p] = xyz[3 * a + 2];
+      xb[p] = xyz[3 * b], yb[p] = xyz[3 * b + 1], zb[p] = xyz[3 * b + 2];
+      xh[p] = xyz[3 * h], yh[p] = xyz[3 * h + 1], zh[p] = xyz[3 * h + 2];
+      for (int s = 0; s < K; s++)
+        {
+          const ptrdiff_t m = nb[20 * b + s] - 1;
+          xn[s][p] = xyz[3 * m], yn[s][p] = xyz[3 * m + 1];
+          zn[s][p] = xyz[3 * m + 2];
+        }
+      qh[p] = q[2 * h], qa[p] = q[2 * a + 1], qb[p] = q[2 * b + 1];
+      ca2[p] = hbaci[a], cb1[p] = hbbas[b];
+      /* out-of-line damping A...nb(B)-B: 2 for a nitrogen with one
+         neighbour (a nitrile) */
+      cut[p] = at[b] == 7 && nb[20 * b + 19] == 1 ? 2.0 : hbnbcut;
+      vrab[p] = srab[hb_lina (a1, b1)], vrah[p] = srab[hb_lina (a1, h1)];
+      vrbh[p] = srab[hb_lina (b1, h1)];
+      vradab[p] = rad[at[a] - 1] + rad[at[b] - 1];
+    }
+  /* the argument of the out-of-line damping A-H...B (as in the test) */
+  SIMD_LOOP
+  for (int p = 0; p < c; p++)
+    {
+      const double rahprbh = (vrah[p] + vrbh[p]) + 1.0e-12;
+      vex[p] = (hbacut / vradab[p]) * (rahprbh / vrab[p] - 1.0);
+      er[p] = vex[p];
+    }
+  /* the distances to the neighbours of B and the arguments of their
+     exponentials */
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        {
+          const double dax = xa[p] - xn[s][p], day = ya[p] - yn[s][p];
+          const double daz = za[p] - zn[s][p];
+          const double dbx = xb[p] - xn[s][p], dby = yb[p] - yn[s][p];
+          const double dbz = zb[p] - zn[s][p];
+          const double ra = sqrt_nn (sqdist (dax, day, daz));
+          const double rb = sqrt_nn (sqdist (dbx, dby, dbz));
+          ranb[s][p] = ra, rbnb[s][p] = rb;
+          const double r = (ra + rb) + 1.0e-12;
+          rnb[s][p] = r;
+          exnb[s][p] = (cut[p] / vradab[p]) * (r / vrab[p] - 1.0);
+          ernb[s][p] = -exnb[s][p];
+        }
+    }
+  /* exp(expo) as exp(); exp(-expo_nb) as the vector loop of the routine
+     (see above): the neighbours below the last even number by
+     _ZGVbN2v_exp, the last one of an odd number by exp() */
+  gfnff_vexp (c, er);
+#if HB2_ON
+  for (int s = 0; s < K - (K & 1); s++)
+    hb2_mvexp (c, ernb[s]);
+#endif
+  if (K & 1)
+    gfnff_vexp (c, ernb[K - 1]);
+  /* outl_nb, their product and the products without one of them, each
+     from 1 in the order of the neighbours (as product() forms them) */
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        onb[s][p] = (2.0 / (1.0 + ernb[s][p])) - 1.0;
+    }
+  SIMD_LOOP
+  for (int p = 0; p < c; p++)
+    otot[p] = 1.0;
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        otot[p] = otot[p] * onb[s][p];
+    }
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        pnb[s][p] = 1.0;
+      for (int u = 0; u < K; u++)
+        {
+          if (u == s)
+            continue;
+          SIMD_LOOP
+          for (int p = 0; p < c; p++)
+            pnb[s][p] = pnb[s][p] * onb[u][p];
+        }
+    }
+
+  SIMD_LOOP
+  for (int p = 0; p < c; p++)
+    {
+      const double rab = vrab[p], rah = vrah[p], rbh = vrbh[p];
+      const double rahprbh = (rah + rbh) + 1.0e-12;
+      const double radab = vradab[p], expo = vex[p], ratio2 = er[p];
+      const double drabx = xa[p] - xb[p], draby = ya[p] - yb[p];
+      const double drabz = za[p] - zb[p];
+      const double rab2 = sqdist (drabx, draby, drabz);
+      const double drahx = xa[p] - xh[p], drahy = ya[p] - yh[p];
+      const double drahz = za[p] - zh[p];
+      const double drbhx = xb[p] - xh[p], drbhy = yb[p] - yh[p];
+      const double drbhz = zb[p] - zh[p];
+      const double rbh2 = sqdist (drbhx, drbhy, drbhz);
+      const double outl = 2.0 / (1.0 + ratio2);
+      const double outl_nb_tot = otot[p];
+      /* long and short damping */
+      const double x1 = rab2 / hblongcut, y1 = x1 * x1;
+      const double ratio1 = (y1 * y1) * y1;
+      const double dampl = 1.0 / (1.0 + ratio1);
+      const double shortcut = hbscut * radab;
+      const double x3 = shortcut / rab2, y3 = x3 * x3;
+      const double ratio3 = (y3 * y3) * y3;
+      const double damps = 1.0 / (1.0 + ratio3);
+      const double damp = damps * dampl;
+      const double ddamp = (-((12.0 * ratio1) / (1.0 + ratio1)))
+                           + ((12.0 * ratio3) / (1.0 + ratio3));
+      const double rbhdamp = damp * ((p_bh / rbh2) / rbh);
+      const double rabdamp = damp * ((p_ab / rab2) / rab);
+      const double rdamp = rbhdamp + rabdamp;
+      const double qhoutl = (qh[p] * outl) * outl_nb_tot;
+      const double cnst = (((ca2[p] * qa[p]) * cb1[p]) * qb[p]) * xhaci;
+      const double aterm = -(((rdamp * qh[p]) * outl_nb_tot) * cnst);
+      const double nbterm = -(((rdamp * qh[p]) * outl) * cnst);
+      const double dterm = -(qhoutl * cnst);
+      /* damping part: rab */
+      double gi = (((rabdamp + rbhdamp) * ddamp) - (3.0 * rabdamp)) / rab2;
+      gi = gi * dterm;
+      double gax = gi * drabx, gay = gi * draby, gaz = gi * drabz;
+      double gbx = -gax, gby = -gay, gbz = -gaz;
+      /* damping part: rbh */
+      gi = -((3.0 * rbhdamp) / rbh2);
+      gi = gi * dterm;
+      double dgx = gi * drbhx, dgy = gi * drbhy, dgz = gi * drbhz;
+      gbx = gbx + dgx, gby = gby + dgy, gbz = gbz + dgz;
+      double ghx = -dgx, ghy = -dgy, ghz = -dgz;
+      /* out-of-line term A-H...B: rab */
+      const double opr = 1.0 + ratio2;
+      const double tmp1
+        = -(((((2.0 * aterm) * ratio2) * expo) / (opr * opr)) / (rahprbh - rab));
+      gi = -((tmp1 * rahprbh) / rab2);
+      dgx = gi * drabx, dgy = gi * draby, dgz = gi * drabz;
+      gax = gax + dgx, gay = gay + dgy, gaz = gaz + dgz;
+      gbx = gbx - dgx, gby = gby - dgy, gbz = gbz - dgz;
+      /* rah, rbh */
+      gi = tmp1 / rah;
+      const double dgax = gi * drahx, dgay = gi * drahy, dgaz = gi * drahz;
+      gax = gax + dgax, gay = gay + dgay, gaz = gaz + dgaz;
+      gi = tmp1 / rbh;
+      const double dgbx = gi * drbhx, dgby = gi * drbhy, dgbz = gi * drbhz;
+      gbx = gbx + dgbx, gby = gby + dgby, gbz = gbz + dgbz;
+      ghx = ghx + (-dgax - dgbx), ghy = ghy + (-dgay - dgby);
+      ghz = ghz + (-dgaz - dgbz);
+      vrab2[p] = rab2, nbt[p] = nbterm;
+      drx[p] = drabx, dry[p] = draby, drz[p] = drabz;
+      eo[p] = -((rdamp * qhoutl) * cnst);
+      go[0][p] = gax, go[1][p] = gay, go[2][p] = gaz;
+      go[3][p] = gbx, go[4][p] = gby, go[5][p] = gbz;
+      go[6][p] = ghx, go[7][p] = ghy, go[8][p] = ghz;
+    }
+  /* out-of-line terms A...nb(B)-B: rab, neighbour after neighbour */
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        {
+          const double r2nb = ernb[s][p], opn = 1.0 + r2nb;
+          const double tmp2
+            = (((((2.0 * nbt[p]) * pnb[s][p]) * r2nb) * exnb[s][p])
+               / (opn * opn))
+              / (rnb[s][p] - vrab[p]);
+          t2[s][p] = tmp2;
+          const double gi = -((tmp2 * rnb[s][p]) / vrab2[p]);
+          const double dgx = gi * drx[p], dgy = gi * dry[p];
+          const double dgz = gi * drz[p];
+          go[0][p] = go[0][p] + dgx, go[1][p] = go[1][p] + dgy;
+          go[2][p] = go[2][p] + dgz;
+          go[3][p] = go[3][p] - dgx, go[4][p] = go[4][p] - dgy;
+          go[5][p] = go[5][p] - dgz;
+        }
+    }
+  /* ranb, rbnb */
+  for (int s = 0; s < K; s++)
+    {
+      SIMD_LOOP
+      for (int p = 0; p < c; p++)
+        {
+          double gi = t2[s][p] / ranb[s][p];
+          const double ax = gi * (xa[p] - xn[s][p]);
+          const double ay = gi * (ya[p] - yn[s][p]);
+          const double az = gi * (za[p] - zn[s][p]);
+          go[0][p] = go[0][p] + ax, go[1][p] = go[1][p] + ay;
+          go[2][p] = go[2][p] + az;
+          gi = t2[s][p] / rbnb[s][p];
+          const double bx = gi * (xb[p] - xn[s][p]);
+          const double by = gi * (yb[p] - yn[s][p]);
+          const double bz = gi * (zb[p] - zn[s][p]);
+          go[3][p] = go[3][p] + bx, go[4][p] = go[4][p] + by;
+          go[5][p] = go[5][p] + bz;
+          go[9 + 3 * s][p] = -ax - bx, go[10 + 3 * s][p] = -ay - by;
+          go[11 + 3 * s][p] = -az - bz;
+        }
+    }
+
+  for (int p = 0; p < c; p++)
+    {
+      const ptrdiff_t t = ent[p];
+      e[t] = eo[p];
+      for (int r = 0; r < 9 + 3 * K; r++)
+        g[HB2_LD * t + r] = go[r][p];
+    }
+}
+
+/* The entries with K neighbours of B in lst (cnt of them), HB2_CH at a
+   time; one place per K that calls hb2_terms.  */
+ALWAYS_INLINE void
+hb2_list (const int K, int cnt, const int *restrict lst, cip hbl, cip at,
+          cdp rad, cdp srab, cdp xyz, cdp q, cdp hbbas, cdp hbaci, cip nb,
+          double hbacut, double hblongcut, double hbscut, double hbnbcut,
+          double hbabmix, double xhaci, dp e, dp g)
+{
+  for (int o = 0; o < cnt; o += HB2_CH)
+    hb2_terms (K, cnt - o < HB2_CH ? cnt - o : HB2_CH, lst + o, hbl, at, rad,
+               srab, xyz, q, hbbas, hbaci, nb, hbacut, hblongcut, hbscut,
+               hbnbcut, hbabmix, xhaci, e, g);
+}
+
+/* n entries (any number): the kind of each and the test, HB2_BLK entries
+   at a time, then the terms of those that pass, by the number of
+   neighbours of B.  */
+#define HB2_BLK 256
+ALWAYS_INLINE void
+hb2_body (int n, cip hbl, cip at, cdp rad, cdp srab, cdp xyz, cdp q,
+          cdp hbbas, cdp hbaci, cip nb, double hbacut, double hblongcut,
+          double hbscut, double hbnbcut, double hbabmix, double xhaci,
+          int nbok, int *restrict st, dp e, dp g)
+{
+  if (!HB2_ON)
+    {
+      for (int t = 0; t < n; t++)
+        st[t] = 0;
+      return;
+    }
+  for (int o = 0; o < n; o += HB2_BLK)
+    {
+      const int m = n - o < HB2_BLK ? n - o : HB2_BLK;
+      int lst[HB2_NBMAX + 1][HB2_BLK], cnt[HB2_NBMAX + 1] = { 0 };
+      for (int t = o; t < o + m; t++)
+        {
+          const ptrdiff_t a = hbl[3 * t], b = hbl[3 * t + 1];
+          const ptrdiff_t h = hbl[3 * t + 2];
+          const int atb = at[b - 1], nbb = nb[20 * (b - 1) + 19];
+          st[t] = 0;
+          /* the carbonyl/nitro oxygens and the aromatic nitrogens with two
+             neighbours have their own routines; so has a B with more
+             neighbours than here */
+          if (atb == 8 && nbb == 1)
+            {
+              const int atc = at[nb[20 * (b - 1)] - 1];
+              if (atc == 6 || atc == 7)
+                continue;
+            }
+          if ((atb == 7 && nbb == 2) || nbb > HB2_NBMAX
+              || !((nbok >> nbb) & 1))
+            continue;
+          const double rab = srab[hb_lina (a, b)], rah = srab[hb_lina (a, h)];
+          const double rbh = srab[hb_lina (b, h)];
+          const double radab = rad[at[a - 1] - 1] + rad[atb - 1];
+          const double rahprbh = (rah + rbh) + 1.0e-12;
+          const double expo = (hbacut / radab) * (rahprbh / rab - 1.0);
+          if (expo > 15.0)
+            {
+              st[t] = 1;
+              continue;
+            }
+          st[t] = 2;
+          lst[nbb][cnt[nbb]++] = t;
+        }
+#define HB2_LIST(K)                                                           \
+  hb2_list (K, cnt[K], lst[K], hbl, at, rad, srab, xyz, q, hbbas, hbaci, nb,  \
+            hbacut, hblongcut, hbscut, hbnbcut, hbabmix, xhaci, e, g);
+      HB2_LIST (0) HB2_LIST (1) HB2_LIST (2) HB2_LIST (3) HB2_LIST (4)
+#undef HB2_LIST
+    }
+}
+
+/* ------------------------------------------------------------------------- */
 /* The versions and the choice between them.  */
 
 #define P_DIST                                                                \
@@ -2925,6 +3592,24 @@ gbv_brdr_body (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
    int *restrict l2, int *restrict n1, int *restrict n2)
 #define A_HBP                                                                 \
   (nab, ab, nh, h, xyz, bpair, thr1, thr2, row, r2, b, fill, l1, l2, n1, n2)
+#define P_HB1                                                                 \
+  (int n, cip hbl, cip at, cdp rad, cdp srab, cdp xyz, cdp q, cdp hbbas,      \
+   cdp hbaci, double hbacut, double hblongcut, double hbscut, dp g,           \
+   double *restrict ehb)
+#define A_HB1                                                                 \
+  (n, hbl, at, rad, srab, xyz, q, hbbas, hbaci, hbacut, hblongcut, hbscut, g, \
+   ehb)
+#define A_HB1V(v)                                                             \
+  (n, hbl, at, rad, srab, xyz, q, hbbas, hbaci, hbacut, hblongcut, hbscut, g, \
+   ehb, v)
+#define P_HB2                                                                 \
+  (int n, cip hbl, cip at, cdp rad, cdp srab, cdp xyz, cdp q, cdp hbbas,      \
+   cdp hbaci, cip nb, double hbacut, double hblongcut, double hbscut,         \
+   double hbnbcut, double hbabmix, double xhaci, int nbok, int *restrict st,  \
+   dp e, dp g)
+#define A_HB2                                                                 \
+  (n, hbl, at, rad, srab, xyz, q, hbbas, hbaci, nb, hbacut, hblongcut,        \
+   hbscut, hbnbcut, hbabmix, xhaci, nbok, st, e, g)
 #define P_REPD                                                                \
   (int m, double xi, double yi, double zi, double zi_rep, double repscal,     \
    cdp xj, cdp yj, cdp zj, cdp rab, cdp alp, cdp zj_rep, cip bp, double thr,  \
@@ -3036,12 +3721,14 @@ gbv_brdr_body (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
   ATTR static void gbmat##SFX P_GBMAT { gbmat_body A_GBMAT; }                 \
   ATTR static double gbgrad##SFX P_GBGRAD { return gbgrad_body A_GBGRAD; }    \
   ATTR static double gbhb##SFX P_GBHB { return gbhb_body A_GBHB; }            \
+  ATTR static void hb2##SFX P_HB2 { hb2_body A_HB2; }                        \
   static const struct kernels kernels##SFX                                    \
     = { dist_row##SFX, rep_dense##SFX,   rep_list##SFX, es_row##SFX,          \
         eeq_row##SFX,  d3_row##SFX,      d3_dense##SFX, c6_row##SFX,          \
         cn_grad_row##SFX, batm##SFX,     bend##SFX,     tors##SFX,            \
         hb_pairs##SFX, numsa##SFX,       gbnn##SFX,     gbpsi##SFX,           \
-        gbmat##SFX,    gbgrad##SFX,      gbhb##SFX };
+        gbmat##SFX,    gbgrad##SFX,      gbhb##SFX,     hb1##SFX,             \
+        hb2##SFX };
 
 struct kernels
 {
@@ -3064,6 +3751,8 @@ struct kernels
   void (*gbmat) P_GBMAT;
   double (*gbgrad) P_GBGRAD;
   double (*gbhb) P_GBHB;
+  int (*hb1) P_HB1;
+  void (*hb2) P_HB2;
 };
 
 /* The surface kernel by itself: its approximate values may use fused
@@ -3077,6 +3766,14 @@ numsa_avx512 P_NUMSA
 {
   return numsa_body A_NUMSA (2);
 }
+#endif
+
+/* The hydrogen-bond kernel by itself: its vector version picks out the
+   entries it keeps with vector instructions.  */
+static int hb1_base P_HB1 { return hb1_body A_HB1V (0); }
+#if K_MULTI
+K_AVX2 static int hb1_avx2 P_HB1 { return hb1_body A_HB1V (1); }
+K_AVX512 static int hb1_avx512 P_HB1 { return hb1_body A_HB1V (2); }
 #endif
 
 K_VERSION (_base, )
@@ -3246,6 +3943,49 @@ void
 gfnff_k_batm P_BATM
 {
   K->batm A_BATM;
+}
+
+/* The hydrogen-bond terms of the first list (see hb1_body), any number of
+   entries, HB1_MAX at a time.  Returns the number of entries that passed the
+   test.  */
+int
+gfnff_k_hb1 P_HB1
+{
+  int m = 0;
+  for (int o = 0; o < n; o += HB1_MAX)
+    m += K->hb1 (n - o < HB1_MAX ? n - o : HB1_MAX, hbl + 3 * (ptrdiff_t) o,
+                 at, rad, srab, xyz, q, hbbas, hbaci, hbacut, hblongcut,
+                 hbscut, g, ehb);
+  return m;
+}
+
+/* The default terms of the second hydrogen-bond list (see hb2_body).  */
+void
+gfnff_k_hb2 P_HB2
+{
+  K->hb2 A_HB2;
+}
+
+/* The number of numbers per entry of the gradients of gfnff_k_hb2.  */
+int
+gfnff_k_hb2_ld (void)
+{
+  return HB2_LD;
+}
+
+/* 1: the hydrogen-bond terms by gfnff_k_hb1 and gfnff_k_hb2; 0 (with
+   GFNFF_HB=fortran in the environment): by the loops over the entries in
+   gfnff_engrad.F90, for comparisons.  */
+int
+gfnff_k_hbterms (void)
+{
+  static int on = -1;
+  if (on < 0)
+    {
+      const char *s = getenv ("GFNFF_HB");
+      on = !(s != NULL && strcmp (s, "fortran") == 0);
+    }
+  return on;
 }
 
 /* Any number of terms: BT_MAX at a time, in their order.  */

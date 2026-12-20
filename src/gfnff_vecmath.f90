@@ -29,6 +29,7 @@ module gfnff_vecmath
   public :: gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_d3_row,gfnff_k_d3_dense
   public :: gfnff_k_c6_row,gfnff_k_cn_grad_row,gfnff_k_batm
   public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
+  public :: gfnff_k_hb1,gfnff_k_hb2,gfnff_k_hb2_ld,gfnff_k_hbterms
   public :: gfnff_k_numsa,gfnff_k_solv
   public :: gfnff_k_gbnn,gfnff_k_gbpsi,gfnff_k_gbmat,gfnff_k_gbgrad,gfnff_k_gbhb
   public :: gfnff_k_gbcompact,gfnff_k_gbpsi_c,gfnff_k_dsdr,gfnff_k_brgemv,gfnff_k_gbexpand
@@ -243,6 +244,53 @@ module gfnff_vecmath
     integer(c_int) function gfnff_k_bonded_block() bind(C,name="gfnff_k_bonded_block")
       import :: c_int
     end function gfnff_k_bonded_block
+
+    !> The hydrogen-bond terms A-H...B of n entries of the first list (abhgfnff_eg1):
+    !> hbl(1:3,i) = A, B, H. Adds the gradients to g and the energies to ehb, entry
+    !> after entry, as the loop over the list adds what the routine returns, except
+    !> that the entries that leave the routine at its first test (expo > 15, zero
+    !> energy and gradient) add nothing, which is the same as long as g and ehb
+    !> cannot hold -0 (copies of a reduction start at +0). Returns the number of
+    !> the other entries. Only for hbalp = 6.
+    integer(c_int) function gfnff_k_hb1(n,hbl,at,rad,srab,xyz,q,hbbas,hbaci,hbacut, &
+       &                                hblongcut,hbscut,g,ehb) bind(C,name="gfnff_k_hb1")
+      import :: c_int,c_double
+      integer(c_int),value :: n
+      integer(c_int),intent(in) :: hbl(3,*),at(*)
+      real(c_double),intent(in) :: rad(*),srab(*),xyz(3,*),q(2,*),hbbas(*),hbaci(*)
+      real(c_double),value :: hbacut,hblongcut,hbscut
+      real(c_double),intent(inout) :: g(3,*),ehb
+    end function gfnff_k_hb1
+
+    !> The default HB terms of n entries of the second list (abhgfnff_eg2new), for the
+    !> entries whose B has at most 4 neighbours: st(i) = 1 for those that leave the
+    !> routine at its first test (expo > 15: no energy, no gradient), st(i) = 2 for the
+    !> others, with the energy in e(i) and in g(:,i) the gradient of A, B, H and of the
+    !> neighbours of B in their order, the same numbers as the routine (with the
+    !> exponentials of the default build's vector loop, see gfnff_kernels.c). st(i) = 0:
+    !> an entry of another kind, of a B with more neighbours, or of a B with nbb
+    !> neighbours while bit nbb of nbok is not set. Only for hbalp = 6.
+    subroutine gfnff_k_hb2(n,hbl,at,rad,srab,xyz,q,hbbas,hbaci,nb,hbacut,hblongcut,hbscut, &
+       &                   hbnbcut,hbabmix,xhaci,nbok,st,e,g) bind(C,name="gfnff_k_hb2")
+      import :: c_int,c_double
+      integer(c_int),value :: n,nbok
+      integer(c_int),intent(in) :: hbl(3,*),at(*),nb(20,*)
+      real(c_double),intent(in) :: rad(*),srab(*),xyz(3,*),q(2,*),hbbas(*),hbaci(*)
+      real(c_double),value :: hbacut,hblongcut,hbscut,hbnbcut,hbabmix,xhaci
+      integer(c_int),intent(out) :: st(*)
+      real(c_double),intent(out) :: e(*),g(*)
+    end subroutine gfnff_k_hb2
+
+    !> The number of numbers per entry in the gradients of gfnff_k_hb2.
+    integer(c_int) function gfnff_k_hb2_ld() bind(C,name="gfnff_k_hb2_ld")
+      import :: c_int
+    end function gfnff_k_hb2_ld
+
+    !> 1: the HB terms by gfnff_k_hb1 and gfnff_k_hb2, 0: by the loops over the
+    !> entries (GFNFF_HB=fortran in the environment).
+    integer(c_int) function gfnff_k_hbterms() bind(C,name="gfnff_k_hbterms")
+      import :: c_int
+    end function gfnff_k_hbterms
 
     !> The solvent accessible surface of atom iat of the ALPB/GBSA model and its
     !> gradient column dsdrt(:,:,iat), with the numbers of the loop over grid points

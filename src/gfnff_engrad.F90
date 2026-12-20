@@ -30,7 +30,8 @@ module gfnff_engrad_module
   use gfnff_math_wrapper
   use gfnff_vecmath,only:gfnff_k_dist_row,gfnff_k_rep_dense,gfnff_k_rep_list, &
      &                 gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_batm,gfnff_k_bend,gfnff_k_tors, &
-     &                 gfnff_k_bonded,gfnff_k_bonded_block
+     &                 gfnff_k_bonded,gfnff_k_bonded_block,gfnff_k_hb1,gfnff_k_hb2,gfnff_k_hb2_ld, &
+     &                 gfnff_k_hbterms
   implicit none
   private
   public :: gfnff_eg,gfnff_results
@@ -61,6 +62,11 @@ module gfnff_engrad_module
   !> length of the small local arrays of the HB routines: the neighbours of an atom
   !> (topo%nb has 20 rows, the last one holds their number)
   integer,private,parameter :: hbmxnb = 20
+  !> the kernel for the default HB terms of the second list (gfnff_k_hb2) by the number
+  !> of neighbours of B: 0 = its results not yet compared with those of abhgfnff_eg2new,
+  !> 1 = the same, -1 = not the same (the routine computes these terms then); see
+  !> hb2_kernel_check
+  integer,private,save :: hb2kstate(0:hbmxnb) = 0
 
 !========================================================================================!
 !========================================================================================!
@@ -195,6 +201,13 @@ contains  !> MODULE PROCEDURES START HERE
     real(wp),allocatable :: hbga(:,:),hbgt(:,:) !> work space of abhgfnff_eg3
     integer,allocatable :: d3list(:,:),d3row(:)
     integer :: ihbt,nhbt,hbtouch(24) !> atoms touched by an HB term (see the HB loop)
+    !> HB terms of the first list by blocks of hb1blk entries (see the HB loop)
+    integer,parameter :: hb1blk = 256
+    integer :: ib,np1
+    !> the default HB terms of the second list by a kernel (see the HB loop)
+    integer :: inb,hb2ld,hb2ok,hb2s
+    integer,allocatable :: hb2st(:)
+    real(wp),allocatable :: hb2e(:),hb2g(:,:)
     !type(tb_timer) :: timer
     real(wp) :: dispthr,cnthr,repthr,hbthr1,hbthr2
     !> square roots of the two cutoffs and the distance of a pair, see "srab" above
@@ -796,7 +809,22 @@ contains  !> MODULE PROCEDURES START HERE
 
     if (nlist%nhb1 .gt. 0.or.nlist%nhb2 .gt. 0) call gfnff_hbq_update(n,topo%qa,param,nlist)
 
-    if (nlist%nhb1 .gt. 0) then
+    if (nlist%nhb1 .gt. 0.and.param%hbalp .eq. 6.0_wp.and.gfnff_k_hbterms() .ne. 0) then
+      !> A kernel (gfnff_k_hb1) computes the terms of a block of entries side by side and
+      !> adds them to g and ehb (here the copies of the reduction) in the order of the
+      !> entries. The entries that leave abhgfnff_eg1 at its first test (most do, with a
+      !> zero energy and gradient) add nothing: the same sums, since copies that start
+      !> at +0 never hold -0, and only -0 would change by adding +0.
+      !$omp parallel do default(none) reduction(+:ehb, g) &
+      !$omp shared(topo, nlist, param, n, at, xyz, srab) &
+      !$omp private(ib, np1)
+      do ib = 1,nlist%nhb1,hb1blk
+        np1 = gfnff_k_hb1(min(hb1blk,nlist%nhb1-ib+1),nlist%hblist1(1,ib),at,param%rad,srab, &
+           &              xyz,nlist%hbq,topo%hbbas,topo%hbaci,param%hbacut,param%hblongcut, &
+           &              param%hbscut,g,ehb)
+      end do
+      !$omp end parallel do
+    else if (nlist%nhb1 .gt. 0) then
       !$omp parallel do default(none) reduction(+:ehb, g) &
       !$omp shared(topo, nlist, param, n, at, xyz, srab) &
       !$omp private(i, j, k, l, etmp, g3tmp)
@@ -820,10 +848,40 @@ contains  !> MODULE PROCEDURES START HERE
       !> and reset.
       g5tmp = 0.0_wp
       allocate (hbga(3,n),hbgt(3,n))
+      !> The default terms (abhgfnff_eg2new) of entries whose B has at most four
+      !> neighbours are computed by a kernel before the loop: hb2st(i) = 1 if the
+      !> entry leaves the routine at its first test (no energy and gradient; such an
+      !> entry adds only zeros to g and ehb below, which changes nothing: the copies
+      !> of the reduction start at +0 and therefore never hold -0), 2 if its energy
+      !> and gradients are in hb2e(i) and hb2g(:,i); the loop places them as the
+      !> routine does. hb2st(i) = 0: the loop calls the routines. The kernel is used for
+      !> a number of neighbours of B only after its results matched those of the routine
+      !> bit for bit (hb2_kernel_check), as some of the routine's exponentials depend on
+      !> how the compiler turned its loop into vector code.
+      hb2ld = gfnff_k_hb2_ld()
+      allocate (hb2st(nlist%nhb2),hb2e(nlist%nhb2),hb2g(hb2ld,nlist%nhb2))
+      hb2ok = 0
+      if (param%hbalp .eq. 6.0_wp.and.gfnff_k_hbterms() .ne. 0) then
+        do hb2s = 0,hbmxnb
+          !$omp atomic read
+          inb = hb2kstate(hb2s)
+          if (inb .ge. 0) hb2ok = ibset(hb2ok,hb2s)
+        end do
+      end if
+      if (hb2ok .ne. 0) then
+        call gfnff_k_hb2(nlist%nhb2,nlist%hblist2,at,param%rad,srab,xyz,nlist%hbq, &
+           &             topo%hbbas,topo%hbaci,topo%nb,param%hbacut,param%hblongcut, &
+           &             param%hbscut,param%hbnbcut,param%hbabmix,param%xhaci_globabh, &
+           &             hb2ok,hb2st,hb2e,hb2g)
+        call hb2_kernel_check(n,at,xyz,srab,param,topo,nlist,hb2st,hb2e,hb2g)
+      else
+        hb2st = 0
+      end if
       !$omp parallel do default(none) reduction(+:ehb, g) &
-      !$omp shared(topo, nlist, param, n, at, xyz, srab) &
-      !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch, hbga, hbgt) firstprivate(g5tmp)
+      !$omp shared(topo, nlist, param, n, at, xyz, srab, hb2st, hb2e, hb2g) &
+      !$omp private(i, j, k, l, etmp, ihbt, nhbt, hbtouch, hbga, hbgt, inb, hb2s) firstprivate(g5tmp)
       do i = 1,nlist%nhb2
+        if (hb2st(i) .eq. 1) cycle
         j = nlist%hblist2(1,i)
         k = nlist%hblist2(2,i)
         l = nlist%hblist2(3,i)
@@ -846,6 +904,32 @@ contains  !> MODULE PROCEDURES START HERE
             !N hetero aromat
             call abhgfnff_eg2_rnr(n,j,k,l,at,xyz,nlist%hbq,srab, &
                & etmp,g5tmp,param,topo)
+          else if (hb2st(i) .eq. 2) then
+            !Default, by the kernel
+            etmp = hb2e(i)
+            hb2s = topo%nb(20,k)
+            if (j .ne. k.and.j .ne. l.and.k .ne. l.and..not.any(topo%nb(1:hb2s,k) .eq. j) &
+               & .and..not.any(topo%nb(1:hb2s,k) .eq. l)) then
+              !> A, B, H and the neighbours of B all differ: each gradient is added to g
+              !> directly, the same sums as through g5tmp below (there 0 + x is added, which
+              !> is x except for x = -0, and adding -0 or +0 to g gives the same: the copies
+              !> of the reduction start at +0 and never hold -0)
+              g(1:3,j) = g(1:3,j)+hb2g(1:3,i)
+              g(1:3,k) = g(1:3,k)+hb2g(4:6,i)
+              g(1:3,l) = g(1:3,l)+hb2g(7:9,i)
+              do inb = 1,hb2s
+                g(1:3,topo%nb(inb,k)) = g(1:3,topo%nb(inb,k))+hb2g(7+3*inb:9+3*inb,i)
+              end do
+              ehb = ehb+etmp
+              cycle
+            end if
+            !> placed as abhgfnff_eg2new places it
+            g5tmp(1:3,j) = g5tmp(1:3,j)+hb2g(1:3,i)
+            g5tmp(1:3,k) = g5tmp(1:3,k)+hb2g(4:6,i)
+            g5tmp(1:3,l) = g5tmp(1:3,l)+hb2g(7:9,i)
+            do inb = 1,hb2s
+              g5tmp(1:3,topo%nb(inb,k)) = g5tmp(1:3,topo%nb(inb,k))+hb2g(7+3*inb:9+3*inb,i)
+            end do
           else
             !Default
             call abhgfnff_eg2new(n,j,k,l,at,xyz,nlist%hbq,srab, &
@@ -863,7 +947,7 @@ contains  !> MODULE PROCEDURES START HERE
         ehb = ehb+etmp
       end do
       !$omp end parallel do
-      deallocate (hbga,hbgt)
+      deallocate (hbga,hbgt,hb2st,hb2e,hb2g)
     end if
 
 !!!!!!!!!!!!!!!!!!
@@ -2164,6 +2248,95 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 
   end subroutine abhgfnff_eg2new
+
+!========================================================================================!
+!> The results of gfnff_k_hb2 (st = 2: energy e(i), gradients gk(:,i)) of the entries
+!> whose number of neighbours of B has not been compared yet are compared with those of
+!> abhgfnff_eg2new, bit for bit after both are placed as the HB loop of gfnff_eg places
+!> them, and the outcome is recorded in hb2kstate (by the number of neighbours, for the
+!> rest of the process); the entries of a number that did not match get st = 0 (the
+!> loop calls the routine for them). Some exponentials of the routine come from the
+!> vector code the compiler made of its loop over the neighbours (see gfnff_kernels.c):
+!> the kernel reproduces the default build, and other builds keep the routine.
+  subroutine hb2_kernel_check(n,at,xyz,srab,param,topo,nlist,st,e,gk)
+    use iso_fortran_env,only:int64
+    implicit none
+    integer,intent(in) :: n,at(n)
+    real(wp),intent(in) :: xyz(3,n),srab(n*(n+1)/2)
+    type(TGFFData),intent(in) :: param
+    type(TGFFTopology),intent(in) :: topo
+    type(TGFFNeighbourList),intent(in) :: nlist
+    integer,intent(inout) :: st(:)
+    real(wp),intent(in) :: e(:),gk(:,:)
+    integer :: i,j,k,l,m,nbb,state,inb,ntch
+    integer :: seen(0:hbmxnb),bad(0:hbmxnb),tch(3+hbmxnb)
+    real(wp) :: etmp
+    real(wp),allocatable :: gr(:,:),gq(:,:)
+    logical :: same
+
+    seen = 0
+    bad = 0
+    do i = 1,size(st)
+      if (st(i) .ne. 2) cycle
+      k = nlist%hblist2(2,i)
+      nbb = topo%nb(20,k)
+      !$omp atomic read
+      state = hb2kstate(nbb)
+      if (state .eq. 1) cycle
+      if (state .lt. 0) then
+        st(i) = 0
+        cycle
+      end if
+      if (.not.allocated(gr)) then
+        allocate (gr(3,n),gq(3,n))
+        gr = 0.0_wp
+        gq = 0.0_wp
+      end if
+      j = nlist%hblist2(1,i)
+      l = nlist%hblist2(3,i)
+      call abhgfnff_eg2new(n,j,k,l,at,xyz,nlist%hbq,srab,etmp,gr,param,topo)
+      gq(1:3,j) = gq(1:3,j)+gk(1:3,i)
+      gq(1:3,k) = gq(1:3,k)+gk(4:6,i)
+      gq(1:3,l) = gq(1:3,l)+gk(7:9,i)
+      do inb = 1,nbb
+        gq(1:3,topo%nb(inb,k)) = gq(1:3,topo%nb(inb,k))+gk(7+3*inb:9+3*inb,i)
+      end do
+      tch(1:3) = [j,k,l]
+      ntch = 3+nbb
+      tch(4:ntch) = topo%nb(1:nbb,k)
+      same = transfer(etmp,1_int64) .eq. transfer(e(i),1_int64)
+      do m = 1,ntch
+        same = same.and.all(transfer(gr(1:3,tch(m)),[1_int64],3) .eq. &
+           &                transfer(gq(1:3,tch(m)),[1_int64],3))
+      end do
+      do m = 1,ntch
+        gr(1:3,tch(m)) = 0.0_wp
+        gq(1:3,tch(m)) = 0.0_wp
+      end do
+      seen(nbb) = 1
+      if (.not.same) bad(nbb) = 1
+    end do
+    if (all(seen .eq. 0)) return
+    !$omp critical (gfnff_hb2kstate)
+    do nbb = 0,hbmxnb
+      if (seen(nbb) .eq. 0) cycle
+      !$omp atomic read
+      state = hb2kstate(nbb)
+      if (bad(nbb) .ne. 0) then
+        state = -1
+      else if (state .eq. 0) then
+        state = 1
+      end if
+      !$omp atomic write
+      hb2kstate(nbb) = state
+    end do
+    !$omp end critical (gfnff_hb2kstate)
+    if (all(bad .eq. 0)) return
+    do i = 1,size(st)
+      if (st(i) .ne. 2) cycle
+      if (bad(topo%nb(20,nlist%hblist2(2,i))) .ne. 0) st(i) = 0
+    end do
+  end subroutine hb2_kernel_check
 
 !> subroutine for case 2: A-H...B including LP position
   subroutine abhgfnff_eg2_rnr(n,A,B,H,at,xyz,q,srab,energy,gdr,param,topo)
