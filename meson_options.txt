@@ -50,8 +50,8 @@ option(
 option(
   'xb_fix',
   type: 'boolean',
-  value: false,
+  value: true,
   yield: true,
-  description: 'halogen-bond list: cutoff tested with each candidate\'s own A...B distance (changes results, see src/gfnff_build.F90)',
+  description: 'halogen-bond list: cutoff tested with each candidate\'s own A...B distance (default; false gives the original reading, another pair\'s distance, see src/gfnff_build.F90)',
 )
 

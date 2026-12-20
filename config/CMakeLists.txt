@@ -39,7 +39,7 @@ set(module-dir "${module-dir}" PARENT_SCOPE)
 # Custom options
 option(WITH_OpenMP "Enable OpenMP support"    TRUE)
 option(WITH_GBSA   "Build with implicit solvation support" TRUE)
-option(WITH_XB_FIX "Halogen-bond list: cutoff tested with each candidate's own A...B distance (changes results, see src/gfnff_build.F90)" FALSE)
+option(WITH_XB_FIX "Halogen-bond list: cutoff tested with each candidate's own A...B distance (OFF gives the original reading, another pair's distance, see src/gfnff_build.F90)" TRUE)
 option(WITH_TESTS  "Enable test binary build" TRUE)
 option(build_exe   "Build an executable"      FALSE)
 # For python bindings install scikit-build and pybind11
