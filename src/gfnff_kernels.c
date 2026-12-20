@@ -47,6 +47,8 @@
 void gfnff_vexp (int n, double *x);
 void gfnff_verf (int n, double *x);
 void gfnff_vpow (int n, double *x, double y);
+/* log of an array with the values of the C library (gfnff_vlog.c) */
+void gfnff_vlog (int n, const double *x, double *y);
 
 #if defined(__GNUC__) && !defined(__clang__)
 /* No a*b+c as one operation (it rounds once instead of twice); vector code for
@@ -2229,11 +2231,11 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
           ai[j] = ovij ? api * rh1i : ami / api;
           aj[j] = ovji ? apj * rh1[j] : amj / apj;
         }
-      for (int j = 0; j < i; j++)
-        {
-          li[j] = kd[j] != 0.0 ? log (ai[j]) : 0.0;
-          lj[j] = kd[j] == 1.0 ? log (aj[j]) : 0.0;
-        }
+      /* the logarithms, of every pair: those that the Fortran loop does not
+         take (kd 0, and lj for kd 2) are not used below (their terms are
+         replaced by 0 or by those of i) */
+      gfnff_vlog (i, ai, li);
+      gfnff_vlog (i, aj, lj);
       /* the terms of every pair: g and dg for i (rhoj, rvdwi) and for j
          (rhoi, rvdwj), 0 where the Fortran loop has none; st: 1 the pair
          sets r1, 2 its ji term uses r1 of an earlier pair */

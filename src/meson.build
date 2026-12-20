@@ -15,6 +15,7 @@ srcs += files(
    'gfnff_fraghess.f90',
    'gfnff_rab.f90',
    'gfnff_vexp.c',
+   'gfnff_vlog.c',
    'gfnff_verf.c',
    'gfnff_vpow.c',
    'gfnff_kernels.c',

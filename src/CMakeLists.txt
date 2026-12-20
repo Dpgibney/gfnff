@@ -17,6 +17,7 @@ list(APPEND srcs
    "${dir}/gfnff_fraghess.f90"
    "${dir}/gfnff_rab.f90"
    "${dir}/gfnff_vexp.c"
+   "${dir}/gfnff_vlog.c"
    "${dir}/gfnff_verf.c"
    "${dir}/gfnff_vpow.c"
    "${dir}/gfnff_kernels.c"
