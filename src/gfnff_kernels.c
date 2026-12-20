@@ -2412,12 +2412,18 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
   return undef;
 }
 
-/* The Born matrix of the P16 kernel, written whole (update sets it to 0 and
-   addBornMatP16 adds to it): Amat(i, j) = Amat(j, i) = keps*dfgb + 0, and
-   0 + keps/brad(i) on the diagonal.  */
+/* The Born matrix of the P16 kernel as update makes it, but only its upper
+   triangle with the diagonal, the part that is read (dsymv with 'u', and
+   the EEQ matrix: goed_gfnff adds the upper triangle, or with full the
+   upper triangle mirrored, the same numbers since the matrix that update
+   makes is symmetric bit for bit).  From zero, addBornMatP16 makes
+   Amat(i, j) = keps*dfgb + 0 and 0 + keps/brad(i) on the diagonal; then
+   update adds 2*hbw(i) to the diagonal (lhb not 0) and the constant c of
+   ALPB to every element (addc not 0), in that order.  The lower triangle
+   is not written.  */
 ALWAYS_INLINE void
 gbmat_body (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad,
-            double zo16, dp amat, dp v)
+            double zo16, int lhb, cdp hbw, double c, int addc, dp amat)
 {
   for (int i = 1; i < nat; i++)
     {
@@ -2437,16 +2443,18 @@ gbmat_body (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad,
           const double fgb = r1 + ab * arg;
           const double dfgb = 1.0 / fgb;
           const double e = keps * dfgb + 0.0;
-          v[j] = e;
-          coli[j] = e;
+          coli[j] = addc ? e + c : e;
         }
-      for (int j = 0; j < i; j++)
-        amat[(size_t) j * nat + i] = v[j];
     }
   for (int i = 0; i < nat; i++)
     {
       const double bp = 1.0 / brad[i];
-      amat[(size_t) i * nat + i] = 0.0 + keps * bp;
+      double d = 0.0 + keps * bp;
+      if (lhb)
+        d = d + 2.0 * hbw[i];
+      if (addc)
+        d = d + c;
+      amat[(size_t) i * nat + i] = d;
     }
 }
 
@@ -2996,8 +3004,8 @@ gbv_brdr_body (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
    G, diag, dpo)
 #define P_GBMAT                                                               \
   (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad, double zo16,       \
-   dp amat, dp v)
-#define A_GBMAT (nat, xs, ys, zs, keps, brad, zo16, amat, v)
+   int lhb, cdp hbw, double c, int addc, dp amat)
+#define A_GBMAT (nat, xs, ys, zs, keps, brad, zo16, lhb, hbw, c, addc, amat)
 #define P_GBGRAD                                                              \
   (int nat, cdp xs, cdp ys, cdp zs, cdp q, double keps, cdp brad,             \
    double zeta, double zo16, dp grad, dp dedbr, dp w)
@@ -3385,14 +3393,16 @@ gfnff_k_gbpsi_c (int nat, cdp xyz, double lrcut, cdp rho, cdp vdwr, cdp svdw,
   return undef;
 }
 
-/* The Born matrix amat(nat, nat) of the P16 kernel, all of it */
+/* The Born matrix amat(nat, nat) of the P16 kernel as update makes it (with
+   2*hbw on the diagonal if lhb, the constant c everywhere if addc): its
+   upper triangle with the diagonal, see gbmat_body */
 void
-gfnff_k_gbmat (int nat, cdp xyz, double keps, cdp brad, double zo16,
-               dp amat)
+gfnff_k_gbmat (int nat, cdp xyz, double keps, cdp brad, double zo16, int lhb,
+               cdp hbw, double c, int addc, dp amat)
 {
-  double *w = gb_soa (nat, xyz, nat);
-  K->gbmat (nat, w, w + nat, w + 2 * nat, keps, brad, zo16, amat,
-            w + 3 * nat);
+  double *w = gb_soa (nat, xyz, 0);
+  K->gbmat (nat, w, w + nat, w + 2 * nat, keps, brad, zo16, lhb, hbw, c,
+            addc, amat);
   free (w);
 }
 

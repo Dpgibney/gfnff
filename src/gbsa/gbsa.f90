@@ -522,6 +522,7 @@ subroutine update_kernels(self, xyz)
 
    integer :: iat, undef
    logical :: compact
+   real(wp) :: cab
 
    self%xyzk = xyz(:, :self%nat)
 
@@ -594,17 +595,17 @@ subroutine update_kernels(self, xyz)
       call getADet(self%nat, xyz, self%vdwr, self%aDet)
    end if
 
-   ! the Born matrix as addBornMatrix makes it from zero
-   call gfnff_k_gbmat(self%nat, xyz, self%keps, self%brad, zetaP16o16, &
-      & self%bornMat)
+   ! the Born matrix as addBornMatrix makes it from zero, with the HB term on
+   ! the diagonal and the constant of ALPB: only the upper triangle with the
+   ! diagonal, the part that is read (symv with 'u'; goed_gfnff)
+   cab = 0.0_wp
+   if (self%alpbet > 0.0_wp) cab = self%keps * self%alpbet / self%aDet
    if (self%lhb) then
-      do iat = 1, self%nat
-         self%bornMat(iat, iat) = self%bornMat(iat, iat) + 2*self%hbw(iat)
-      enddo
-   endif
-   if (self%alpbet > 0.0_wp) then
-      self%bornMat(:self%nat, :self%nat) = self%bornMat(:self%nat, :self%nat) &
-         & + self%keps * self%alpbet / self%aDet
+      call gfnff_k_gbmat(self%nat, xyz, self%keps, self%brad, zetaP16o16, &
+         & 1, self%hbw, cab, merge(1, 0, self%alpbet > 0.0_wp), self%bornMat)
+   else
+      call gfnff_k_gbmat(self%nat, xyz, self%keps, self%brad, zetaP16o16, &
+         & 0, self%brad, cab, merge(1, 0, self%alpbet > 0.0_wp), self%bornMat)
    end if
 
 end subroutine update_kernels

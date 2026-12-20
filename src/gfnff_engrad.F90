@@ -1702,8 +1702,16 @@ contains  !> MODULE PROCEDURES START HERE
 
 #ifdef WITH_GBSA
         if (allocated(gbsa)) then
+          !> (only the upper triangle of bornMat is set: the kernels write no other part,
+          !> and the matrix update makes is symmetric bit for bit, so for the lower
+          !> triangle of A the mirrored element is the same number)
           if (full) then
-            A(:n,:n) = A(:n,:n)+gbsa%bornMat(:,:)
+            do i = 1,n
+              A(1:i,i) = A(1:i,i)+gbsa%bornMat(1:i,i)
+              do j = 1,i-1
+                A(i,j) = A(i,j)+gbsa%bornMat(j,i)
+              end do
+            end do
           else
             do i = 1,n
               A(1:i,i) = A(1:i,i)+gbsa%bornMat(1:i,i)

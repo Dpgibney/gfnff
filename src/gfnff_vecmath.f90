@@ -299,12 +299,16 @@ module gfnff_vecmath
       real(c_double),intent(inout) :: brad(*),brdr(*)
     end function gfnff_k_gbpsi
 
-    !> The whole Born matrix amat(nat,nat) of the P16 kernel (0 + addBornMatP16)
-    subroutine gfnff_k_gbmat(nat,xyz,keps,brad,zo16,amat) bind(C,name="gfnff_k_gbmat")
+    !> The Born matrix amat(nat,nat) of the P16 kernel as update makes it (0 +
+    !> addBornMatP16, then 2*hbw on the diagonal if lhb /= 0, then c added to every
+    !> element if addc /= 0), but only its upper triangle with the diagonal: the lower
+    !> triangle is not written (hbw is not read if lhb is 0)
+    subroutine gfnff_k_gbmat(nat,xyz,keps,brad,zo16,lhb,hbw,c,addc,amat) &
+        & bind(C,name="gfnff_k_gbmat")
       import :: c_int,c_double
-      integer(c_int),value :: nat
-      real(c_double),intent(in) :: xyz(*),brad(*)
-      real(c_double),value :: keps,zo16
+      integer(c_int),value :: nat,lhb,addc
+      real(c_double),intent(in) :: xyz(*),brad(*),hbw(*)
+      real(c_double),value :: keps,zo16,c
       real(c_double),intent(inout) :: amat(*)
     end subroutine gfnff_k_gbmat
 
