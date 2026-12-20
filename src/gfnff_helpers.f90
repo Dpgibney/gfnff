@@ -104,10 +104,13 @@ contains !> MODULE PROCEDURES START HERE
     integer :: i1,i2,i3,i4,i5,i6,i7,i8,i9,i10
     integer :: n0,n1,n2,n3,n4,n5,n6,n7,n8,n9,n10
     integer :: a1,a2,a3,a4,a5,a6,a7,a8,a9,a10
-    integer :: list(n),m,mm,nn,c(10),cdum(10,600),iring
-    integer :: adum1(0:n),adum2(0:n),kk,j,idum(600),same(600),k
-    real(wp) :: w(n),av,sd
+    integer,parameter :: maxr = 600  ! ring walks kept (each ring is found several times)
+    integer :: list(n),m,mm,nn,c(10),cdum(10,maxr),iring
+    integer :: adum1(0:n),adum2(0:n),kk,j,idum(maxr),same(maxr)
+    real(wp) :: w(n)
 
+    cout = 0
+    irout = 0
     if (n .le. 2) return
 
     nn = nbin(20,a0_in)
@@ -137,7 +140,7 @@ contains !> MODULE PROCEDURES START HERE
       a0 = a0_in
       n0 = nb(20,a0)
 
-      do i1 = 1,n0
+      walk: do i1 = 1,n0
         a1 = nb(i1,a0)
         if (a1 .eq. a0) cycle
         n1 = nb(20,a1)
@@ -154,6 +157,7 @@ contains !> MODULE PROCEDURES START HERE
             c(3) = a3
             if (a3 .eq. a0.and.chkrng(n,3,c)) then
               iring = 3
+              if (kk .eq. maxr) exit walk
               kk = kk+1
               cdum(1:iring,kk) = c(1:iring)
               idum(kk) = iring
@@ -165,6 +169,7 @@ contains !> MODULE PROCEDURES START HERE
               c(4) = a4
               if (a4 .eq. a0.and.chkrng(n,4,c)) then
                 iring = 4
+                if (kk .eq. maxr) exit walk
                 kk = kk+1
                 cdum(1:iring,kk) = c(1:iring)
                 idum(kk) = iring
@@ -176,6 +181,7 @@ contains !> MODULE PROCEDURES START HERE
                 c(5) = a5
                 if (a5 .eq. a0.and.chkrng(n,5,c)) then
                   iring = 5
+                  if (kk .eq. maxr) exit walk
                   kk = kk+1
                   cdum(1:iring,kk) = c(1:iring)
                   idum(kk) = iring
@@ -187,6 +193,7 @@ contains !> MODULE PROCEDURES START HERE
                   c(6) = a6
                   if (a6 .eq. a0.and.chkrng(n,6,c)) then
                     iring = 6
+                    if (kk .eq. maxr) exit walk
                     kk = kk+1
                     cdum(1:iring,kk) = c(1:iring)
                     idum(kk) = iring
@@ -196,7 +203,7 @@ contains !> MODULE PROCEDURES START HERE
             end do
           end do
         end do
-      end do
+      end do walk
     end do
 
 ! compare
@@ -224,24 +231,14 @@ contains !> MODULE PROCEDURES START HERE
     m = 0
     do i = 1,kk
       if (same(i) .eq. 0) then
+        !> irout(20) holds the count, so at most 19 rings fit (as in xtb).
+        !> With the old cap of 20 the count became 20 or 21, and the ring
+        !> loops read past the end of this atom's entries.
+        if (m .eq. 19) exit
         m = m+1
-        if (m .gt. 20) exit !stop 'too many rings'
         irout(m) = idum(i)     ! number of atoms in ring m
         nn = idum(i)
         cout(1:nn,m) = cdum(1:nn,i)
-        i2 = 0
-        do k = 1,nn            ! determine if its a hetereo
-          i1 = at(cdum(k,i))
-          i2 = i2+i1
-        end do
-        av = dble(i2)/dble(nn)
-        sd = 0
-        cout(m,19) = 0
-        do k = 1,nn
-          i1 = at(cdum(k,i))
-          sd = sd+(av-dble(i1))**2
-        end do
-        if (sd .gt. 1.d-6) cout(m,19) = idint(1000.*sqrt(sd)/dble(nn))
       end if
     end do
     irout(20) = m  ! number of rings for this atom
