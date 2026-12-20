@@ -1410,7 +1410,7 @@ numsa_ndouble (int nno, int ngrid)
 ALWAYS_INLINE size_t
 numsa_nint (int nno, int ngrid)
 {
-  return (size_t) nno + 16 + (size_t) ngrid + 16;
+  return 2 * ((size_t) nno + 16) + (size_t) ngrid + 16;
 }
 
 /* The marked pairs of the free points: buffers of every thread, grown as
@@ -1727,14 +1727,16 @@ sa_keep2_avx2 (int nr, int nrp, int nw, const float *restrict mb, float lim,
    from 1; dw and iw: work arrays of numsa_ndouble and numsa_nint elements;
    level: 0 plain, 1 AVX2, 2 AVX-512 (a constant; the approximate values use
    fused multiply-adds with 1 and 2).  Returns the surface of the atom;
-   grads, the gradient column of the atom (3*nat), is overwritten.  */
+   grads, the gradient column of the atom, is overwritten: with compact 0 all
+   of it (3*nat), with compact 1 only the atom and its neighbours, in that
+   order (3*(nno + 1) numbers: the atom, then nnl[0], nnl[1], ...).  */
 ALWAYS_INLINE double
 numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
             cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys,
             cdp gzs, const float *restrict gxf, const float *restrict gyf,
             const float *restrict gzf, cdp angw, double gmax, double gdev,
             double ah0, double ah1, double ah3, double tolsesp, dp dw,
-            int *restrict iw, dp grads, const int level)
+            int *restrict iw, dp grads, int compact, const int level)
 {
   const int use_fma = level > 0;
   const double xa = xyz[3 * (ptrdiff_t) iat];
@@ -1755,7 +1757,7 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
   float *restrict qgz = qgy + gp, *restrict mbf = qgz + gp;
   uint64_t *restrict cand
     = (uint64_t *) (ppz + gp + (5 * c + 4 * gp + 1) / 2);
-  int *restrict fid = iw, *restrict rem = fid + c;
+  int *restrict fid = iw, *restrict rem = fid + c, *restrict fps = rem + gp;
 
   /* The margin M of the approximate values in double precision.  Their
      difference from s - limit of the Fortran loop comes from the rounding
@@ -1777,7 +1779,7 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
       fx[nf] = p[0], fy[nf] = p[1], fz[nf] = p[2];
       fro[nf] = trj2[2 * (ptrdiff_t) ia + 1];
       fri[nf] = trj2[2 * (ptrdiff_t) ia];
-      fvd[nf] = vdwsa[ia], fid[nf] = ia;
+      fvd[nf] = vdwsa[ia], fid[nf] = ia, fps[nf] = compact ? i + 1 : ia;
       fbd[nf] = d2 - (bury * bury * (1.0 + 1e-10) + 1e-20);
       nf += d2 < reach * reach * (1.0 + 1e-10) + 1e-20;
     }
@@ -2009,7 +2011,7 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
       htx[h] = tx, hty[h] = ty, htz[h] = tz, ht2[h] = t2;
       hvd[h] = fvd[i];
       hin[h] = t2 < fro[i] ? ~(uint64_t) 0 : 0;
-      hk[h] = 3 * fid[i];
+      hk[h] = 3 * fps[i];
     }
   /* their factors and derivative terms (the expressions of the Fortran
      loop); the factor 1 for those not within the outer limit */
@@ -2046,7 +2048,7 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
      the pairs) as the Fortran loop forms them, in one loop so that the two
      chains of additions overlap.  The column of the atom itself is summed in
      registers (no neighbour is the atom itself).  */
-  memset (grads, 0, 3 * (size_t) nat * sizeof (double));
+  memset (grads, 0, 3 * (size_t) (compact ? nno + 1 : nat) * sizeof (double));
   double sasai = 0.0, ga0 = 0.0, ga1 = 0.0, ga2 = 0.0;
   const int nboth = nh < nr ? nh : nr;
 #define SA_SUM(r_)                                                            \
@@ -2089,9 +2091,10 @@ numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
     SA_GRAD (h);
 #undef SA_SUM
 #undef SA_GRAD
-  grads[3 * (ptrdiff_t) iat] = ga0;
-  grads[3 * (ptrdiff_t) iat + 1] = ga1;
-  grads[3 * (ptrdiff_t) iat + 2] = ga2;
+  const ptrdiff_t self = compact ? 0 : 3 * (ptrdiff_t) iat;
+  grads[self] = ga0;
+  grads[self + 1] = ga1;
+  grads[self + 2] = ga2;
   return sasai;
 }
 
@@ -2149,11 +2152,11 @@ gbnn_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, double srcut2,
   return nrad;
 }
 
-/* Work of gbpsi_body, in numbers of doubles */
+/* Work of gbpsi_body, in numbers of doubles (with G not NULL: g 1) */
 static size_t
-gbpsi_ndouble (int nat)
+gbpsi_ndouble (int nat, int g)
 {
-  return 16 * (size_t) nat + 2 * GB_ROW (nat);
+  return g ? 17 * (size_t) nat : 16 * (size_t) nat + 2 * GB_ROW (nat);
 }
 
 /* The Born radii brad and their derivatives brdr(3, nat, nat), as
@@ -2165,11 +2168,21 @@ gbpsi_ndouble (int nat)
    way only and the ij term is skipped (case 1 of compute_psi), the ji term
    uses r1 of an earlier pair: that is reproduced too.  If no earlier pair
    has set r1, the Fortran reads it undefined: then 1 is returned (else 0),
-   and the caller is to use the Fortran routine instead.  */
+   and the caller is to use the Fortran routine instead.
+   With G not NULL brdr is not written, but what makes it: G(nat, nat) the
+   factors dg, column j (of brad(j)) and row i holding the dg of
+   brdr(:, i, j) (G(j, j) = 0), diag(3, nat) the diagonal
+   dpsitr(:, i)*dpsi(i) and dpo(nat) the factors dpsi.  Then for i /= j
+   brdr(:, i, j) = (0 - G(i, j)*(x(:, j) - x(:, i)))*dpo(j), the same
+   numbers as above: for i > j the term above is
+   (0 + dg*(x(:, i) - x(:, j)))*dpsi(j), and x(:, i) - x(:, j) is
+   -(x(:, j) - x(:, i)) exactly, so dg times it the negative of dg times the
+   other; where the two coordinates are equal both differences are +0, and
+   0 plus or minus dg*(+0) is +0 either way.  */
 ALWAYS_INLINE int
 gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
             cdp svdw, double c1, double alp, double bet, double gam, dp brad,
-            dp brdr, dp w)
+            dp brdr, dp w, dp G, dp diag, dp dpo)
 {
   const size_t np = GB_ROW (nat);
   dp psi = w, dpx = psi + nat, dpy = dpx + nat, dpz = dpy + nat;
@@ -2177,7 +2190,11 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
   dp rr = rh1 + nat, r1b = rr + nat, kd = r1b + nat, st = kd + nat;
   dp ai = st + nat, aj = ai + nat, li = aj + nat, lj = li + nat;
   dp gi = lj + nat, gj = gi + nat;
-  dp dgi = gj + nat, dgj = dgi + np;
+  /* the dg of the pairs (i, j < i): of the terms of i in row i of dgi, of
+     those of j in row i of dgj; with G, straight in G (column i, rows j < i)
+     and in dgjt, then put in G (row i, columns j < i) */
+  dp dgi = G ? NULL : gj + nat, dgj = G ? NULL : dgi + np;
+  dp dgjt = G ? gj + nat : NULL;
   for (int a = 0; a < nat; a++)
     {
       psi[a] = 0.0;
@@ -2192,7 +2209,8 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
     {
       const double xi = xs[i], yi = ys[i], zi = zs[i];
       const double rhoi = rho[i], rvi = vdwr[i], rh1i = rh1[i];
-      dp dgir = dgi + GB_ROW (i), dgjr = dgj + GB_ROW (i);
+      double *dgir = G ? G + (size_t) nat * i : dgi + GB_ROW (i);
+      double *dgjr = G ? dgjt : dgj + GB_ROW (i);
       /* distances, and the arguments of the logarithms; kd: 0 beyond the
          cutoff, 1 two logarithms, 2 one (case 0 with equal radii) */
       SIMD_LOOP
@@ -2328,6 +2346,9 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
           dpy[j] = dpy[j] - dg * (yi - ys[j]);
           dpz[j] = dpz[j] - dg * (zi - zs[j]);
         }
+      if (G)
+        for (int j = 0; j < i; j++)
+          G[(size_t) nat * j + i] = dgjr[j];
     }
   /* Born radii, and the factors of the columns of brdr (compute_bornr) */
   for (int a = 0; a < nat; a++)
@@ -2347,6 +2368,18 @@ gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
       dps = c1 * dps;
       brad[a] = br;
       dpsi[a] = dps;
+    }
+  if (G)
+    {
+      for (int i = 0; i < nat; i++)
+        {
+          G[(size_t) nat * i + i] = 0.0;
+          diag[3 * i] = dpx[i] * dpsi[i];
+          diag[3 * i + 1] = dpy[i] * dpsi[i];
+          diag[3 * i + 2] = dpz[i] * dpsi[i];
+          dpo[i] = dpsi[i];
+        }
+      return undef;
     }
   /* brdr, every element once: in row i of pairs, column i above the
      diagonal, the diagonal, and row i of the columns j < i */
@@ -2517,6 +2550,359 @@ gbhb_body (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
 }
 
 /* ------------------------------------------------------------------------- */
+/* The products dsdr = dsdrt . gamsasa (update) and grad = grad + brdr . dEdbr
+   (addGradient) without the dense arrays dsdrt(3, nat, nat) and
+   brdr(3, nat, nat).  The Fortran forms them with dgemv of the linked BLAS;
+   written and read every call, the two arrays are what eight runs at once
+   cannot keep in the shared cache from about 150 atoms on.  Here dsdrt comes
+   in compact columns (the atom and its neighbours, from numsa_body with
+   compact 1) and brdr as its factors (gbpsi_body with G, a third of its
+   size, read once for the three components), and the products are formed
+   with the arithmetic of OpenBLAS 0.3.34's dgemv_n for one thread and
+   alpha 1.  There the rows r < m - m%4 (m = 3 nat) get the columns in
+   blocks of four (then one of two and one of one, for n mod 4), the result
+   of each block added to y(r) in turn; a block of four is
+     variant 0 (Skylake-X):   t = a1 x1, t = fma (a0, x0, t),
+                              t = fma (a2, x2, t), t = fma (a3, x3, t),
+                              y = fma (t, 1, y)
+     variant 1 (Haswell, Zen): p = a0 x0, q = a1 x1, p = fma (a2, x2, p),
+                              q = fma (a3, x3, q), y = fma (1, p + q, y)
+   a block of two t = a1 x1, t = fma (a0, x0, t), y = fma (t, 1, y) (0) or
+   y = fma (1, a0 x0 + a1 x1, y) (1), a single column y = y + a0 (x0 1).
+   The last m%4 rows (compiled C there, with other roundings) are left to
+   dgemv itself, called for a copy of those rows (see GBV_LDT).  Which
+   variant the linked BLAS has, if either, is found once by comparing with
+   dgemv (gfnff_k_gbcompact); if neither, below GBV_MINNAT atoms (where the
+   dense arrays are faster) and above GBV_MAXNAT (where OpenBLAS may share
+   the rows out among threads, which changes their roundings), the caller
+   uses the dense arrays and dgemv.  */
+
+extern void dgemv_ (const char *, const int *, const int *, const double *,
+                    const double *, const int *, const double *, const int *,
+                    const double *, double *, const int *, size_t);
+
+/* rows 0..mk-1 of y: a block of four columns a0..a3 with x0..x3 */
+ALWAYS_INLINE void
+gbv_blk4 (int v, int mk, cdp a0, cdp a1, cdp a2, cdp a3, double x0,
+          double x1, double x2, double x3, dp y)
+{
+  if (v == 0)
+    {
+      SIMD_LOOP
+      for (int r = 0; r < mk; r++)
+        {
+          double t = a1[r] * x1;
+          t = __builtin_fma (a0[r], x0, t);
+          t = __builtin_fma (a2[r], x2, t);
+          t = __builtin_fma (a3[r], x3, t);
+          y[r] = __builtin_fma (t, 1.0, y[r]);
+        }
+    }
+  else
+    {
+      SIMD_LOOP
+      for (int r = 0; r < mk; r++)
+        {
+          double p = a0[r] * x0, q = a1[r] * x1;
+          p = __builtin_fma (a2[r], x2, p);
+          q = __builtin_fma (a3[r], x3, q);
+          y[r] = __builtin_fma (1.0, p + q, y[r]);
+        }
+    }
+}
+
+/* a block of two columns */
+ALWAYS_INLINE void
+gbv_blk2 (int v, int mk, cdp a0, cdp a1, double x0, double x1, dp y)
+{
+  if (v == 0)
+    {
+      SIMD_LOOP
+      for (int r = 0; r < mk; r++)
+        {
+          double t = a1[r] * x1;
+          t = __builtin_fma (a0[r], x0, t);
+          y[r] = __builtin_fma (t, 1.0, y[r]);
+        }
+    }
+  else
+    {
+      SIMD_LOOP
+      for (int r = 0; r < mk; r++)
+        y[r] = __builtin_fma (1.0, a0[r] * x0 + a1[r] * x1, y[r]);
+    }
+}
+
+/* a single column */
+ALWAYS_INLINE void
+gbv_blk1 (int mk, cdp a0, double x0, dp y)
+{
+  const double xa = x0 * 1.0;
+  SIMD_LOOP
+  for (int r = 0; r < mk; r++)
+    y[r] = y[r] + a0[r] * xa;
+}
+
+/* Column c of dsdrt from its compact form into col (zeros elsewhere), or
+   (clear 1) those places back to 0.  dsoff[c]: where its numbers start in
+   dsdrc; nnsas, nnlists: the neighbour lists (atom numbers from 1).  */
+ALWAYS_INLINE void
+gbv_scatter (int c, int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc,
+             dp col, int clear)
+{
+  cdp v = dsdrc + dsoff[c];
+  cip l = nnlists + (size_t) nat * c;
+  const int nn = nnsas[c];
+  col[3 * c] = clear ? 0.0 : v[0];
+  col[3 * c + 1] = clear ? 0.0 : v[1];
+  col[3 * c + 2] = clear ? 0.0 : v[2];
+  for (int s = 0; s < nn; s++)
+    {
+      dp e = col + 3 * (ptrdiff_t) (l[s] - 1);
+      e[0] = clear ? 0.0 : v[3 * s + 3];
+      e[1] = clear ? 0.0 : v[3 * s + 4];
+      e[2] = clear ? 0.0 : v[3 * s + 5];
+    }
+}
+
+/* Rows 0..mk-1 of dsdr = dsdrt . gam (beta 0: they start at +0, as the
+   scaling of dgemv makes them); buf: 4 m zeros, left so.  */
+ALWAYS_INLINE void
+gbv_dsdr_body (int v, int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc,
+               cdp gam, dp dsdr, dp buf)
+{
+  const int m = 3 * nat, mk = m - (m & 3);
+  for (int r = 0; r < mk; r++)
+    dsdr[r] = 0.0;
+  dp b0 = buf, b1 = b0 + m, b2 = b1 + m, b3 = b2 + m;
+  int c = 0;
+  for (; c + 4 <= nat; c += 4)
+    {
+      for (int j = 0; j < 4; j++)
+        gbv_scatter (c + j, nat, nnsas, nnlists, dsoff, dsdrc, buf + m * j, 0);
+      gbv_blk4 (v, mk, b0, b1, b2, b3, gam[c], gam[c + 1], gam[c + 2],
+                gam[c + 3], dsdr);
+      for (int j = 0; j < 4; j++)
+        gbv_scatter (c + j, nat, nnsas, nnlists, dsoff, dsdrc, buf + m * j, 1);
+    }
+  if (nat & 2)
+    {
+      for (int j = 0; j < 2; j++)
+        gbv_scatter (c + j, nat, nnsas, nnlists, dsoff, dsdrc, buf + m * j, 0);
+      gbv_blk2 (v, mk, b0, b1, gam[c], gam[c + 1], dsdr);
+      for (int j = 0; j < 2; j++)
+        gbv_scatter (c + j, nat, nnsas, nnlists, dsoff, dsdrc, buf + m * j, 1);
+      c += 2;
+    }
+  if (nat & 1)
+    {
+      gbv_scatter (c, nat, nnsas, nnlists, dsoff, dsdrc, b0, 0);
+      gbv_blk1 (mk, b0, gam[c], dsdr);
+      gbv_scatter (c, nat, nnsas, nnlists, dsoff, dsdrc, b0, 1);
+    }
+}
+
+/* The element of brdr in column c (of brad(c)), row of atom a, component
+   with coordinates X (see gbpsi_body with G) */
+#define GBV_BRDR_E(a, c, X, g, xc, p, d)                                      \
+  ((a) == (c) ? (d) : (0.0 - (g)[a] * ((xc) - (X)[a])) * (p))
+
+/* The same off the diagonal */
+#define GBV_BRDR_O(ga, xc, xa, p) ((0.0 - (ga) * ((xc) - (xa))) * (p))
+
+/* The chain of a block of four columns into y (see gbv_blk4) */
+#define GBV_CHAIN4(v, e0, e1, e2, e3, w0, w1, w2, w3, y)                      \
+  do                                                                          \
+    {                                                                         \
+      if ((v) == 0)                                                           \
+        {                                                                     \
+          double t_ = (e1) * (w1);                                            \
+          t_ = __builtin_fma ((e0), (w0), t_);                                \
+          t_ = __builtin_fma ((e2), (w2), t_);                                \
+          t_ = __builtin_fma ((e3), (w3), t_);                                \
+          (y) = __builtin_fma (t_, 1.0, (y));                                 \
+        }                                                                     \
+      else                                                                    \
+        {                                                                     \
+          double p_ = (e0) * (w0), q_ = (e1) * (w1);                          \
+          p_ = __builtin_fma ((e2), (w2), p_);                                \
+          q_ = __builtin_fma ((e3), (w3), q_);                                \
+          (y) = __builtin_fma (1.0, p_ + q_, (y));                            \
+        }                                                                     \
+    }                                                                         \
+  while (0)
+
+/* ... of two columns, and of one */
+#define GBV_CHAIN2(v, e0, e1, w0, w1, y)                                      \
+  do                                                                          \
+    {                                                                         \
+      if ((v) == 0)                                                           \
+        {                                                                     \
+          double t_ = (e1) * (w1);                                            \
+          t_ = __builtin_fma ((e0), (w0), t_);                                \
+          (y) = __builtin_fma (t_, 1.0, (y));                                 \
+        }                                                                     \
+      else                                                                    \
+        (y) = __builtin_fma (1.0, (e0) * (w0) + (e1) * (w1), (y));            \
+    }                                                                         \
+  while (0)
+#define GBV_CHAIN1(e0, w0, y) ((y) = (y) + (e0) * (w0))
+
+/* Rows a0..a1-1 of y (as yx, yy, yz) += the block of four columns c..c+3 of
+   brdr times x, the three components in one pass over G; sel: whether the
+   rows may include the diagonal of the block.  */
+ALWAYS_INLINE void
+gbv_brdr_rows4 (int v, int sel, int a0, int a1, int c, int nat, cdp xs,
+                cdp ys, cdp zs, cdp G, cdp diag, cdp dpo, cdp x, dp yx,
+                dp yy, dp yz)
+{
+  cdp g0 = G + (size_t) nat * c, g1 = g0 + nat, g2 = g1 + nat, g3 = g2 + nat;
+  const double p0 = dpo[c], p1 = dpo[c + 1], p2 = dpo[c + 2], p3 = dpo[c + 3];
+  const double w0 = x[c], w1 = x[c + 1], w2 = x[c + 2], w3 = x[c + 3];
+  const double X0 = xs[c], X1 = xs[c + 1], X2 = xs[c + 2], X3 = xs[c + 3];
+  const double Y0 = ys[c], Y1 = ys[c + 1], Y2 = ys[c + 2], Y3 = ys[c + 3];
+  const double Z0 = zs[c], Z1 = zs[c + 1], Z2 = zs[c + 2], Z3 = zs[c + 3];
+  cdp d0 = diag + 3 * c, d1 = d0 + 3, d2 = d1 + 3, d3 = d2 + 3;
+  SIMD_LOOP
+  for (int a = a0; a < a1; a++)
+    {
+      const double ga0 = g0[a], ga1 = g1[a], ga2 = g2[a], ga3 = g3[a];
+      const double xa = xs[a], ya = ys[a], za = zs[a];
+      double ex0 = GBV_BRDR_O (ga0, X0, xa, p0);
+      double ex1 = GBV_BRDR_O (ga1, X1, xa, p1);
+      double ex2 = GBV_BRDR_O (ga2, X2, xa, p2);
+      double ex3 = GBV_BRDR_O (ga3, X3, xa, p3);
+      double ey0 = GBV_BRDR_O (ga0, Y0, ya, p0);
+      double ey1 = GBV_BRDR_O (ga1, Y1, ya, p1);
+      double ey2 = GBV_BRDR_O (ga2, Y2, ya, p2);
+      double ey3 = GBV_BRDR_O (ga3, Y3, ya, p3);
+      double ez0 = GBV_BRDR_O (ga0, Z0, za, p0);
+      double ez1 = GBV_BRDR_O (ga1, Z1, za, p1);
+      double ez2 = GBV_BRDR_O (ga2, Z2, za, p2);
+      double ez3 = GBV_BRDR_O (ga3, Z3, za, p3);
+      if (sel)
+        {
+          ex0 = a == c ? d0[0] : ex0, ey0 = a == c ? d0[1] : ey0;
+          ez0 = a == c ? d0[2] : ez0;
+          ex1 = a == c + 1 ? d1[0] : ex1, ey1 = a == c + 1 ? d1[1] : ey1;
+          ez1 = a == c + 1 ? d1[2] : ez1;
+          ex2 = a == c + 2 ? d2[0] : ex2, ey2 = a == c + 2 ? d2[1] : ey2;
+          ez2 = a == c + 2 ? d2[2] : ez2;
+          ex3 = a == c + 3 ? d3[0] : ex3, ey3 = a == c + 3 ? d3[1] : ey3;
+          ez3 = a == c + 3 ? d3[2] : ez3;
+        }
+      GBV_CHAIN4 (v, ex0, ex1, ex2, ex3, w0, w1, w2, w3, yx[a]);
+      GBV_CHAIN4 (v, ey0, ey1, ey2, ey3, w0, w1, w2, w3, yy[a]);
+      GBV_CHAIN4 (v, ez0, ez1, ez2, ez3, w0, w1, w2, w3, yz[a]);
+    }
+}
+
+/* ... a block of two columns c, c+1 */
+ALWAYS_INLINE void
+gbv_brdr_rows2 (int v, int sel, int a0, int a1, int c, int nat, cdp xs,
+                cdp ys, cdp zs, cdp G, cdp diag, cdp dpo, cdp x, dp yx,
+                dp yy, dp yz)
+{
+  cdp g0 = G + (size_t) nat * c, g1 = g0 + nat;
+  const double p0 = dpo[c], p1 = dpo[c + 1], w0 = x[c], w1 = x[c + 1];
+  const double X0 = xs[c], X1 = xs[c + 1], Y0 = ys[c], Y1 = ys[c + 1];
+  const double Z0 = zs[c], Z1 = zs[c + 1];
+  cdp d0 = diag + 3 * c, d1 = d0 + 3;
+  SIMD_LOOP
+  for (int a = a0; a < a1; a++)
+    {
+      const double ga0 = g0[a], ga1 = g1[a];
+      const double xa = xs[a], ya = ys[a], za = zs[a];
+      double ex0 = GBV_BRDR_O (ga0, X0, xa, p0);
+      double ex1 = GBV_BRDR_O (ga1, X1, xa, p1);
+      double ey0 = GBV_BRDR_O (ga0, Y0, ya, p0);
+      double ey1 = GBV_BRDR_O (ga1, Y1, ya, p1);
+      double ez0 = GBV_BRDR_O (ga0, Z0, za, p0);
+      double ez1 = GBV_BRDR_O (ga1, Z1, za, p1);
+      if (sel)
+        {
+          ex0 = a == c ? d0[0] : ex0, ey0 = a == c ? d0[1] : ey0;
+          ez0 = a == c ? d0[2] : ez0;
+          ex1 = a == c + 1 ? d1[0] : ex1, ey1 = a == c + 1 ? d1[1] : ey1;
+          ez1 = a == c + 1 ? d1[2] : ez1;
+        }
+      GBV_CHAIN2 (v, ex0, ex1, w0, w1, yx[a]);
+      GBV_CHAIN2 (v, ey0, ey1, w0, w1, yy[a]);
+      GBV_CHAIN2 (v, ez0, ez1, w0, w1, yz[a]);
+    }
+}
+
+/* ... a single column c */
+ALWAYS_INLINE void
+gbv_brdr_rows1 (int sel, int a0, int a1, int c, int nat, cdp xs, cdp ys,
+                cdp zs, cdp G, cdp diag, cdp dpo, cdp x, dp yx, dp yy, dp yz)
+{
+  cdp g0 = G + (size_t) nat * c;
+  const double p0 = dpo[c], w0 = x[c] * 1.0;
+  const double X0 = xs[c], Y0 = ys[c], Z0 = zs[c];
+  cdp d0 = diag + 3 * c;
+  SIMD_LOOP
+  for (int a = a0; a < a1; a++)
+    {
+      const double ga0 = g0[a];
+      double ex0 = GBV_BRDR_O (ga0, X0, xs[a], p0);
+      double ey0 = GBV_BRDR_O (ga0, Y0, ys[a], p0);
+      double ez0 = GBV_BRDR_O (ga0, Z0, zs[a], p0);
+      if (sel)
+        {
+          ex0 = a == c ? d0[0] : ex0, ey0 = a == c ? d0[1] : ey0;
+          ez0 = a == c ? d0[2] : ez0;
+        }
+      GBV_CHAIN1 (ex0, w0, yx[a]);
+      GBV_CHAIN1 (ey0, w0, yy[a]);
+      GBV_CHAIN1 (ez0, w0, yz[a]);
+    }
+}
+
+/* All rows of y(nat, 3) (y as three arrays: y(a, k) is row 3 a + k of the
+   gradient) += brdr . x, the elements of brdr made from G, diag and dpo as
+   they are needed: for every block of columns, the rows before its
+   diagonal, those of its diagonal, the rows after it.  */
+#define GBV_BRDR_ARGS nat, xs, ys, zs, G, diag, dpo, x, yx, yy, yz
+ALWAYS_INLINE void
+gbv_brdr_vbody (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
+                cdp dpo, cdp x, dp yall)
+{
+  dp yx = yall, yy = yx + nat, yz = yy + nat;
+  int c = 0;
+  for (; c + 4 <= nat; c += 4)
+    {
+      gbv_brdr_rows4 (v, 0, 0, c, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows4 (v, 1, c, c + 4, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows4 (v, 0, c + 4, nat, c, GBV_BRDR_ARGS);
+    }
+  if (nat & 2)
+    {
+      gbv_brdr_rows2 (v, 0, 0, c, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows2 (v, 1, c, c + 2, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows2 (v, 0, c + 2, nat, c, GBV_BRDR_ARGS);
+      c += 2;
+    }
+  if (nat & 1)
+    {
+      gbv_brdr_rows1 (0, 0, c, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows1 (1, c, c + 1, c, GBV_BRDR_ARGS);
+      gbv_brdr_rows1 (0, c + 1, nat, c, GBV_BRDR_ARGS);
+    }
+}
+#undef GBV_BRDR_ARGS
+
+ALWAYS_INLINE void
+gbv_brdr_body (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag,
+               cdp dpo, cdp x, dp yall)
+{
+  if (v == 0)
+    gbv_brdr_vbody (0, nat, xs, ys, zs, G, diag, dpo, x, yall);
+  else
+    gbv_brdr_vbody (1, nat, xs, ys, zs, G, diag, dpo, x, yall);
+}
+
+/* ------------------------------------------------------------------------- */
 /* The versions and the choice between them.  */
 
 #define P_DIST                                                                \
@@ -2591,10 +2977,12 @@ gbhb_body (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
    cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys, cdp gzs,        \
    const float *restrict gxf, const float *restrict gyf,                      \
    const float *restrict gzf, cdp angw, double gmax, double gdev, double ah0, \
-   double ah1, double ah3, double tolsesp, dp dw, int *restrict iw, dp grads)
+   double ah1, double ah3, double tolsesp, dp dw, int *restrict iw, dp grads, \
+   int compact)
 #define A_NUMSA(f)                                                            \
   (iat, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr, ngrid, gxs, gys, gzs, \
-   gxf, gyf, gzf, angw, gmax, gdev, ah0, ah1, ah3, tolsesp, dw, iw, grads, f)
+   gxf, gyf, gzf, angw, gmax, gdev, ah0, ah1, ah3, tolsesp, dw, iw, grads,    \
+   compact, f)
 #define P_GBNN                                                                \
   (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, double srcut2,             \
    int *restrict nnsas, int *restrict nnlists, dp d2)
@@ -2602,9 +2990,10 @@ gbhb_body (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
 #define P_GBPSI                                                               \
   (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,         \
    cdp svdw, double c1, double alp, double bet, double gam, dp brad,          \
-   dp brdr, dp w)
+   dp brdr, dp w, dp G, dp diag, dp dpo)
 #define A_GBPSI                                                               \
-  (nat, xs, ys, zs, lrcut2, rho, vdwr, svdw, c1, alp, bet, gam, brad, brdr, w)
+  (nat, xs, ys, zs, lrcut2, rho, vdwr, svdw, c1, alp, bet, gam, brad, brdr, w, \
+   G, diag, dpo)
 #define P_GBMAT                                                               \
   (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad, double zo16,       \
    dp amat, dp v)
@@ -2684,6 +3073,23 @@ K_VERSION (_base, )
 #if K_MULTI
 K_VERSION (_avx2, K_AVX2)
 K_VERSION (_avx512, K_AVX512)
+#endif
+
+/* The products without the dense arrays (gbv_*): with fused multiply-adds,
+   so only in the vector versions (the plain one keeps the dense arrays) */
+#if K_MULTI
+#define P_GBVD                                                                \
+  (int v, int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc, cdp gam,     \
+   dp dsdr, dp buf)
+#define A_GBVD (v, nat, nnsas, nnlists, dsoff, dsdrc, gam, dsdr, buf)
+#define P_GBVB                                                                \
+  (int v, int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag, cdp dpo, cdp x,   \
+   dp yall)
+#define A_GBVB (v, nat, xs, ys, zs, G, diag, dpo, x, yall)
+K_AVX2_FMA static void gbv_dsdr_avx2 P_GBVD { gbv_dsdr_body A_GBVD; }
+K_AVX512_FMA static void gbv_dsdr_avx512 P_GBVD { gbv_dsdr_body A_GBVD; }
+K_AVX2_FMA static void gbv_brdr_avx2 P_GBVB { gbv_brdr_body A_GBVB; }
+K_AVX512_FMA static void gbv_brdr_avx512 P_GBVB { gbv_brdr_body A_GBVB; }
 #endif
 
 /* The kernels in use: the plain ones unless kernels_choose () (run before
@@ -2882,7 +3288,7 @@ gfnff_k_numsa (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa,
                cdp gys, cdp gzs, const float *restrict gxf,
                const float *restrict gyf, const float *restrict gzf,
                cdp angw, double gmax, double gdev, double ah0, double ah1,
-               double ah3, double tolsesp, dp grads)
+               double ah3, double tolsesp, dp grads, int compact)
 {
   enum { ND = 6144, NI = 1536 };
   double dbuf[ND];
@@ -2895,7 +3301,7 @@ gfnff_k_numsa (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa,
   const double s
     = K->numsa (iat - 1, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr,
                 ngrid, gxs, gys, gzs, gxf, gyf, gzf, angw, gmax, gdev, ah0,
-                ah1, ah3, tolsesp, dw, iw, grads);
+                ah1, ah3, tolsesp, dw, iw, grads, compact);
   if (dw != dbuf)
     free (dw);
   if (iw != ibuf)
@@ -2956,10 +3362,25 @@ gfnff_k_gbpsi (int nat, cdp xyz, double lrcut, cdp rho, cdp vdwr, cdp svdw,
                double c1, double alp, double bet, double gam, dp brad,
                dp brdr)
 {
-  double *w = gb_soa (nat, xyz, gbpsi_ndouble (nat));
+  double *w = gb_soa (nat, xyz, gbpsi_ndouble (nat, 0));
   const int undef
     = K->gbpsi (nat, w, w + nat, w + 2 * nat, lrcut * lrcut, rho, vdwr, svdw,
-                c1, alp, bet, gam, brad, brdr, w + 3 * nat);
+                c1, alp, bet, gam, brad, brdr, w + 3 * nat, NULL, NULL, NULL);
+  free (w);
+  return undef;
+}
+
+/* The same, but instead of brdr what makes it: G(nat, nat), diag(3, nat) and
+   dpo(nat) (see gbpsi_body), for gfnff_k_brgemv */
+int
+gfnff_k_gbpsi_c (int nat, cdp xyz, double lrcut, cdp rho, cdp vdwr, cdp svdw,
+                 double c1, double alp, double bet, double gam, dp brad, dp G,
+                 dp diag, dp dpo)
+{
+  double *w = gb_soa (nat, xyz, gbpsi_ndouble (nat, 1));
+  const int undef
+    = K->gbpsi (nat, w, w + nat, w + 2 * nat, lrcut * lrcut, rho, vdwr, svdw,
+                c1, alp, bet, gam, brad, NULL, w + 3 * nat, G, diag, dpo);
   free (w);
   return undef;
 }
@@ -2993,4 +3414,383 @@ double
 gfnff_k_gbhb (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
 {
   return K->gbhb (nat, q, hbw, dhbdw, dsdrt, grad);
+}
+
+/* ------------------------------------------------------------------------- */
+/* The surface and Born derivatives without the dense arrays (see gbv_blk4):
+   dsdrt in compact columns, dsdrc(dsoff(i)+1:dsoff(i+1)) holding the atom i
+   and then its neighbours nnlists(1:nnsas(i), i), three numbers each, and
+   brdr as G, diag and dpo (gfnff_k_gbpsi_c).  The last m%4 rows are left to
+   dgemv, on a copy of them with GBV_LDT numbers a column: the C code of
+   dgemv_n for them does the same arithmetic for any leading dimension but
+   m%4 itself (which it never is in the dense array, except with one atom,
+   where the whole array is copied).  */
+
+#define GBV_LDT(m) ((m) < 4 ? (m) : 4)
+
+/* Rows mk..m-1 (the last atom's) of dsdrt from the compact columns, into
+   tb(GBV_LDT (m), nat) */
+static void
+gbv_dsdr_tail (int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc,
+               dp tb)
+{
+  const int m = 3 * nat, m3 = m & 3, last = nat - 1, ldt = GBV_LDT (m);
+  for (int c = 0; c < nat; c++)
+    {
+      cdp v = dsdrc + dsoff[c], src = NULL;
+      if (c == last)
+        src = v;
+      else
+        {
+          cip l = nnlists + (size_t) nat * c;
+          for (int s = 0; s < nnsas[c]; s++)
+            if (l[s] == nat)
+              {
+                src = v + 3 * (s + 1);
+                break;
+              }
+        }
+      dp e = tb + (size_t) ldt * c - (3 - m3);
+      for (int k = 3 - m3; k < 3; k++)
+        e[k] = src ? src[k] : 0.0;
+    }
+}
+
+/* Rows mk..m-1 of brdr from G, diag and dpo, into tb(GBV_LDT (m), nat); xs,
+   ys, zs: the coordinates */
+static void
+gbv_brdr_tail (int nat, cdp xs, cdp ys, cdp zs, cdp G, cdp diag, cdp dpo,
+               dp tb)
+{
+  const int m = 3 * nat, m3 = m & 3, last = nat - 1, ldt = GBV_LDT (m);
+  for (int c = 0; c < nat; c++)
+    {
+      dp e = tb + (size_t) ldt * c - (3 - m3);
+      cdp g = G + (size_t) nat * c;
+      for (int k = 3 - m3; k < 3; k++)
+        {
+          cdp X = k == 0 ? xs : (k == 1 ? ys : zs);
+          e[k] = GBV_BRDR_E (last, c, X, g, X[c], dpo[c], diag[3 * c + k]);
+        }
+    }
+}
+
+/* dsdr = dsdrt . gam as dgemv with beta 0 (variant v) */
+static void
+gbv_dsdr_run (int v, int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc,
+              cdp gam, dp dsdr)
+{
+#if K_MULTI
+  const int m = 3 * nat, m3 = m & 3, mk = m - m3, inc = 1, ldt = GBV_LDT (m);
+  const double one = 1.0, zero = 0.0;
+  double *buf = calloc (4 * (size_t) m + (size_t) ldt * nat, sizeof (double));
+  if (!buf)
+    abort ();
+  if (k_level >= 2)
+    gbv_dsdr_avx512 (v, nat, nnsas, nnlists, dsoff, dsdrc, gam, dsdr, buf);
+  else
+    gbv_dsdr_avx2 (v, nat, nnsas, nnlists, dsoff, dsdrc, gam, dsdr, buf);
+  if (m3)
+    {
+      dp tb = buf + 4 * (size_t) m;
+      gbv_dsdr_tail (nat, nnsas, nnlists, dsoff, dsdrc, tb);
+      dgemv_ ("N", &m3, &nat, &one, tb, &ldt, gam, &inc, &zero, dsdr + mk,
+              &inc, 1);
+    }
+  free (buf);
+#else
+  (void) v, (void) nat, (void) nnsas, (void) nnlists, (void) dsoff;
+  (void) dsdrc, (void) gam, (void) dsdr;
+  abort ();
+#endif
+}
+
+/* grad = grad + brdr . x as dgemv with beta 1 (variant v) */
+static void
+gbv_brdr_run (int v, int nat, cdp xyz, cdp G, cdp diag, cdp dpo, cdp x,
+              dp grad)
+{
+#if K_MULTI
+  const int m = 3 * nat, m3 = m & 3, mk = m - m3, inc = 1, ldt = GBV_LDT (m);
+  const double one = 1.0;
+  double *w = gb_soa (nat, xyz, 3 * (size_t) nat + (size_t) ldt * nat);
+  cdp xs = w, ys = w + nat, zs = w + 2 * nat;
+  dp y = w + 3 * nat;
+  for (int a = 0; a < nat; a++)
+    {
+      y[a] = grad[3 * a];
+      y[nat + a] = grad[3 * a + 1];
+      y[2 * nat + a] = grad[3 * a + 2];
+    }
+  if (k_level >= 2)
+    gbv_brdr_avx512 (v, nat, xs, ys, zs, G, diag, dpo, x, y);
+  else
+    gbv_brdr_avx2 (v, nat, xs, ys, zs, G, diag, dpo, x, y);
+  for (int r = 0; r < mk; r++)
+    grad[r] = y[(size_t) nat * (r % 3) + r / 3];
+  if (m3)
+    {
+      dp tb = w + 6 * (size_t) nat;
+      gbv_brdr_tail (nat, xs, ys, zs, G, diag, dpo, tb);
+      dgemv_ ("N", &m3, &nat, &one, tb, &ldt, x, &inc, &one, grad + mk, &inc,
+              1);
+    }
+  free (w);
+#else
+  (void) v, (void) nat, (void) xyz, (void) G, (void) diag, (void) dpo;
+  (void) x, (void) grad;
+  abort ();
+#endif
+}
+
+/* The comparison with dgemv: random numbers of varied size and sign, a
+   share of them zeros of either sign */
+static uint64_t
+gbt_rnd (uint64_t *s)
+{
+  *s ^= *s << 13;
+  *s ^= *s >> 7;
+  *s ^= *s << 17;
+  return *s;
+}
+
+static double
+gbt_val (uint64_t *s, int zpct)
+{
+  const uint64_t u = gbt_rnd (s);
+  if ((int) (u % 100) < zpct)
+    return (u >> 8) & 1 ? 0.0 : -0.0;
+  return ((double) (u >> 11) / 9007199254740992.0 - 0.5)
+         * ldexp (1.0, (int) (gbt_rnd (s) % 40) - 20);
+}
+
+/* For nat atoms: bit 0 set if variant 0 gives the numbers of dgemv in both
+   products, bit 1 if variant 1 does */
+static int
+gbv_compare (int nat, uint64_t *s)
+{
+  const int m = 3 * nat, inc = 1;
+  const size_t mm = (size_t) m * nat, nn = (size_t) nat * nat;
+  const double one = 1.0, zero = 0.0;
+  int *nnsas = malloc ((size_t) nat * sizeof (int));
+  int *nnl = malloc (nn * sizeof (int));
+  int *dsoff = malloc (((size_t) nat + 1) * sizeof (int));
+  double *dense = calloc (mm, sizeof (double)); /* dsdrt, then brdr */
+  double *gam = malloc ((size_t) nat * sizeof (double));
+  double *y0 = malloc ((size_t) m * sizeof (double));
+  double *y1 = malloc ((size_t) m * sizeof (double));
+  double *y2 = malloc ((size_t) m * sizeof (double));
+  double *xyz = malloc ((size_t) m * sizeof (double));
+  double *G = malloc (nn * sizeof (double));
+  double *diag = malloc ((size_t) m * sizeof (double));
+  double *dpo = malloc ((size_t) nat * sizeof (double));
+  if (!nnsas || !nnl || !dsoff || !dense || !gam || !y0 || !y1
+      || !y2 || !xyz || !G || !diag || !dpo)
+    abort ();
+  /* neighbour lists in ascending order, about a third of the atoms */
+  dsoff[0] = 0;
+  for (int c = 0; c < nat; c++)
+    {
+      int n = 0;
+      for (int b = 0; b < nat; b++)
+        if (b != c && gbt_rnd (s) % 3 == 0)
+          nnl[(size_t) nat * c + n++] = b + 1;
+      nnsas[c] = n;
+      dsoff[c + 1] = dsoff[c] + 3 * (n + 1);
+    }
+  double *dsdrc = malloc ((size_t) dsoff[nat] * sizeof (double));
+  if (!dsdrc)
+    abort ();
+  for (int k = 0; k < dsoff[nat]; k++)
+    dsdrc[k] = gbt_val (s, 10);
+  for (int c = 0; c < nat; c++)
+    {
+      gam[c] = gbt_val (s, 10);
+      gbv_scatter (c, nat, nnsas, nnl, dsoff, dsdrc, dense + (size_t) m * c,
+                   0);
+    }
+  int ok = 3;
+  for (int r = 0; r < m; r++)
+    y0[r] = gbt_val (s, 20);
+  memcpy (y1, y0, (size_t) m * sizeof (double));
+  dgemv_ ("N", &m, &nat, &one, dense, &m, gam, &inc, &zero, y1, &inc, 1);
+  for (int v = 0; v < 2; v++)
+    {
+      memcpy (y2, y0, (size_t) m * sizeof (double));
+      gbv_dsdr_run (v, nat, nnsas, nnl, dsoff, dsdrc, gam, y2);
+      if (memcmp (y1, y2, (size_t) m * sizeof (double)) != 0)
+        ok &= ~(1 << v);
+    }
+  /* brdr; some coordinates equal */
+  for (int r = 0; r < m; r++)
+    xyz[r] = gbt_rnd (s) % 8 == 0 ? 0.5 * (double) (r % 3)
+                                  : 10.0 * gbt_val (s, 0) * 1048576.0;
+  for (size_t k = 0; k < nn; k++)
+    G[k] = gbt_val (s, 10);
+  for (int c = 0; c < nat; c++)
+    {
+      G[(size_t) nat * c + c] = 0.0;
+      dpo[c] = gbt_val (s, 5);
+      gam[c] = gbt_val (s, 10); /* (x) */
+    }
+  for (int r = 0; r < m; r++)
+    diag[r] = gbt_val (s, 10);
+  for (int c = 0; c < nat; c++)
+    for (int a = 0; a < nat; a++)
+      for (int k = 0; k < 3; k++)
+        {
+          const double Xa = xyz[3 * a + k], Xc = xyz[3 * c + k];
+          dense[(size_t) m * c + 3 * a + k]
+            = a == c ? diag[3 * c + k]
+                     : (0.0 - G[(size_t) nat * c + a] * (Xc - Xa)) * dpo[c];
+        }
+  for (int r = 0; r < m; r++)
+    y0[r] = gbt_val (s, 20);
+  memcpy (y1, y0, (size_t) m * sizeof (double));
+  dgemv_ ("N", &m, &nat, &one, dense, &m, gam, &inc, &one, y1, &inc, 1);
+  for (int v = 0; v < 2; v++)
+    {
+      memcpy (y2, y0, (size_t) m * sizeof (double));
+      gbv_brdr_run (v, nat, xyz, G, diag, dpo, gam, y2);
+      if (memcmp (y1, y2, (size_t) m * sizeof (double)) != 0)
+        ok &= ~(1 << v);
+    }
+  free (dsdrc), free (nnsas), free (nnl), free (dsoff), free (dense);
+  free (gam), free (y0), free (y1), free (y2), free (xyz);
+  free (G), free (diag), free (dpo);
+  return ok;
+}
+
+/* The largest number of atoms for which OpenBLAS 0.3.34 computes the
+   products on one thread (m n at most 460799) */
+#define GBV_MAXNAT 391
+
+/* Which variant the linked dgemv computes, for every number of atoms tried
+   (all four of nat mod 4, and up to GBV_MAXNAT), or -1 */
+static int
+gbv_selftest (void)
+{
+  static const int nats[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+                              29, 64, 131, 196, 255, GBV_MAXNAT };
+  uint64_t s = 88172645463325252ull;
+  int ok = 3;
+  for (size_t t = 0; t < sizeof nats / sizeof nats[0] && ok; t++)
+    ok &= gbv_compare (nats[t], &s);
+  return ok & 1 ? 0 : (ok & 2 ? 1 : -1);
+}
+
+/* The smallest number of atoms for which the products are formed without
+   the dense arrays: with fewer, the dense arrays stay in the cache of a
+   core even with eight runs at once, and dgemv is faster.  */
+#define GBV_MINNAT 100
+
+static int gb_var = -2; /* -2: not known yet */
+
+/* 1: update and addGradient can do without the dense arrays (the kernels
+   have fused multiply-adds, GBV_MINNAT to GBV_MAXNAT atoms, and the linked
+   dgemv computes as one of the variants); 0: they are to use the dense
+   arrays and dgemv.  GFNFF_GBDENSE=1 in the environment: always 0;
+   GFNFF_GBDENSE=0: from one atom on (for comparisons).  */
+int
+gfnff_k_gbcompact (int nat)
+{
+  static int min = -1; /* the smallest number of atoms, or 0: never */
+  if (min < 0)
+    {
+      const char *e = getenv ("GFNFF_GBDENSE");
+      min = GBV_MINNAT;
+      if (e != NULL && strcmp (e, "1") == 0)
+        min = 0;
+      else if (e != NULL && strcmp (e, "0") == 0)
+        min = 1;
+    }
+  if (k_level < 1 || min == 0 || nat < min || nat > GBV_MAXNAT)
+    return 0;
+  int v = __atomic_load_n (&gb_var, __ATOMIC_ACQUIRE);
+  if (v == -2)
+    {
+      v = gbv_selftest ();
+      __atomic_store_n (&gb_var, v, __ATOMIC_RELEASE);
+    }
+  return v >= 0;
+}
+
+/* dsdr(3, nat) = dsdrt . gam (the gemv of update) from the compact columns */
+void
+gfnff_k_dsdr (int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc, cdp gam,
+              dp dsdr)
+{
+  gbv_dsdr_run (gb_var, nat, nnsas, nnlists, dsoff, dsdrc, gam, dsdr);
+}
+
+/* grad(3, nat) = grad + brdr . dedbr (the gemv of addGradient) from G, diag
+   and dpo; xyz: the coordinates of update */
+void
+gfnff_k_brgemv (int nat, cdp xyz, cdp G, cdp diag, cdp dpo, cdp dedbr,
+                dp grad)
+{
+  gbv_brdr_run (gb_var, nat, xyz, G, diag, dpo, dedbr, grad);
+}
+
+/* The whole of dsdrt from the compact columns */
+void
+gfnff_k_gbexpand (int nat, cip nnsas, cip nnlists, cip dsoff, cdp dsdrc,
+                  dp dsdrt)
+{
+  const size_t m = 3 * (size_t) nat;
+  memset (dsdrt, 0, m * (size_t) nat * sizeof (double));
+  for (int c = 0; c < nat; c++)
+    gbv_scatter (c, nat, nnsas, nnlists, dsoff, dsdrc, dsdrt + m * c, 0);
+}
+
+/* gfnff_k_gbhb from the compact columns.  The dense loop adds
+   col(k)*d to every grad(k); where col(k) is +0 (not the atom or one of its
+   neighbours) that changes nothing, unless grad(k) is -0 or d is not finite:
+   then the dense loop is run (on dsdrt, made whole).  A sum of two numbers
+   is never -0 unless both are, so no grad(k) becomes -0 on the way.  */
+double
+gfnff_k_gbhb_c (int nat, cdp q, cdp hbw, cdp dhbdw, cip nnsas, cip nnlists,
+                cip dsoff, cdp dsdrc, dp dsdrt, dp grad)
+{
+  const size_t m = 3 * (size_t) nat;
+  int dense = 0;
+  for (size_t k = 0; k < m; k++)
+    dense |= grad[k] == 0.0 && signbit (grad[k]);
+  for (int i = 0; i < nat; i++)
+    {
+      double d = dhbdw[i];
+      if (fabs (d) <= 0.0)
+        continue;
+      d = d * q[i] * q[i];
+      dense |= !isfinite (d);
+    }
+  if (dense)
+    {
+      gfnff_k_gbexpand (nat, nnsas, nnlists, dsoff, dsdrc, dsdrt);
+      return K->gbhb (nat, q, hbw, dhbdw, dsdrt, grad);
+    }
+  double ghb = 0.0;
+  for (int i = 0; i < nat; i++)
+    ghb = ghb + hbw[i] * (q[i] * q[i]);
+  for (int i = 0; i < nat; i++)
+    {
+      double d = dhbdw[i];
+      if (fabs (d) <= 0.0)
+        continue;
+      d = d * q[i] * q[i];
+      cdp v = dsdrc + dsoff[i];
+      cip l = nnlists + (size_t) nat * i;
+      dp g = grad + 3 * (size_t) i;
+      g[0] = g[0] + v[0] * d;
+      g[1] = g[1] + v[1] * d;
+      g[2] = g[2] + v[2] * d;
+      for (int s = 0; s < nnsas[i]; s++)
+        {
+          g = grad + 3 * (ptrdiff_t) (l[s] - 1);
+          g[0] = g[0] + v[3 * s + 3] * d;
+          g[1] = g[1] + v[3 * s + 4] * d;
+          g[2] = g[2] + v[3 * s + 5] * d;
+        }
+    }
+  return ghb;
 }

@@ -187,6 +187,18 @@ module gfnff_solvation_solv_gbsa
       !> make neither ddpair nor nnlistr: see update_kernels)
       real(wp), allocatable :: xyzk(:, :)
 
+      !> With the kernels and gfnff_k_gbcompact (see update_kernels): 1 if brdr is
+      !> not made, but bfac(nat*nat), bdia(3*nat), bdps(nat) (gfnff_k_gbpsi_c), else 0
+      integer :: cbmode = 0
+      real(wp), allocatable :: bfac(:), bdia(:), bdps(:)
+
+      !> 1 if dsdrt is not made, but its compact columns:
+      !> dsdrc(dsoff(i)+1:dsoff(i+1)) the atom i and then its neighbours
+      !> nnlists(1:nnsas(i), i), three numbers each; else 0
+      integer :: csmode = 0
+      integer, allocatable :: dsoff(:)
+      real(wp), allocatable :: dsdrc(:)
+
    contains
 
       !> Update coordinates and internal state
@@ -442,6 +454,8 @@ subroutine update(self, num, xyz)
       call update_kernels(self, xyz)
       return
    end if
+   self%cbmode = 0
+   self%csmode = 0
 
    ! initialize the neighbor list
    call update_nnlist_gbsa(self%nat, self%ntpair, self%ppind, xyz, &
@@ -497,7 +511,8 @@ end function useKernels
 subroutine update_kernels(self, xyz)
    use gfnff_solvation_solv_born, only : alp, bet, gam
    use gfnff_solvation_solv_kernel, only : zetaP16o16
-   use gfnff_vecmath, only : gfnff_k_gbnn, gfnff_k_gbpsi, gfnff_k_gbmat
+   use gfnff_vecmath, only : gfnff_k_gbnn, gfnff_k_gbpsi, gfnff_k_gbmat, &
+      & gfnff_k_gbcompact, gfnff_k_gbpsi_c, gfnff_k_dsdr
 
    !> Instance of the solvation model
    class(TBorn), intent(inout) :: self
@@ -505,15 +520,32 @@ subroutine update_kernels(self, xyz)
    !> Cartesian coordinates
    real(wp), intent(in) :: xyz(:, :)
 
-   integer :: iat
+   integer :: iat, undef
+   logical :: compact
 
    self%xyzk = xyz(:, :self%nat)
 
    self%nnrad = gfnff_k_gbnn(self%nat, xyz, self%lrcut, self%srcut, &
       & self%nnsas, self%nnlists)
 
-   if (gfnff_k_gbpsi(self%nat, xyz, self%lrcut, self%rho, self%vdwr, &
-      & self%svdw, self%bornScale, alp, bet, gam, self%brad, self%brdr) /= 0) then
+   ! brdr and dsdrt only as what makes them, where the products with them can
+   ! be formed so (with the numbers of the gemv of the linked BLAS)
+   compact = gfnff_k_gbcompact(self%nat) /= 0
+   if (compact) then
+      if (.not.allocated(self%bfac)) then
+         allocate(self%bfac(self%nat*self%nat), self%bdia(3*self%nat), &
+            & self%bdps(self%nat), self%dsoff(self%nat+1))
+      end if
+      undef = gfnff_k_gbpsi_c(self%nat, xyz, self%lrcut, self%rho, self%vdwr, &
+         & self%svdw, self%bornScale, alp, bet, gam, self%brad, self%bfac, &
+         & self%bdia, self%bdps)
+      self%cbmode = 1
+   else
+      undef = gfnff_k_gbpsi(self%nat, xyz, self%lrcut, self%rho, self%vdwr, &
+         & self%svdw, self%bornScale, alp, bet, gam, self%brad, self%brdr)
+      self%cbmode = 0
+   end if
+   if (undef /= 0) then
       ! compute_psi reads r1 undefined here (only with unphysical radii or
       ! geometries): leave it to the Fortran routines
       call update_nnlist_gbsa(self%nat, self%ntpair, self%ppind, xyz, &
@@ -521,15 +553,35 @@ subroutine update_kernels(self, xyz)
          & self%nnlistr, self%ddpair, .false.)
       call compute_bornr(self%nat, self%nnrad, self%nnlistr, self%ddpair, &
          & self%vdwr, self%rho, self%svdw, self%bornScale, self%brad, self%brdr)
+      self%cbmode = 0
    end if
 
-   ! compute solvent accessible surface and its derivatives
-   call compute_numsa(self%nat, self%nnsas, self%nnlists, xyz, self%vdwsa, &
-      & self%wrp, self%trj2, self%angWeight, self%angGrid, &
-      & self%sasa, self%dsdrt)
-
-   ! contract surface gradient
-   call gemv(self%dsdrt, self%gamsasa, self%dsdr)
+   ! compute solvent accessible surface and its derivatives, and contract the
+   ! surface gradient
+   if (compact) then
+      self%dsoff(1) = 0
+      do iat = 1, self%nat
+         self%dsoff(iat+1) = self%dsoff(iat) + 3*(self%nnsas(iat)+1)
+      end do
+      if (allocated(self%dsdrc)) then
+         if (size(self%dsdrc) < self%dsoff(self%nat+1)) deallocate(self%dsdrc)
+      end if
+      if (.not.allocated(self%dsdrc)) then
+         allocate(self%dsdrc(self%dsoff(self%nat+1) + self%dsoff(self%nat+1)/4 + 64))
+      end if
+      call compute_numsa(self%nat, self%nnsas, self%nnlists, xyz, self%vdwsa, &
+         & self%wrp, self%trj2, self%angWeight, self%angGrid, &
+         & self%sasa, self%dsdrt, self%dsoff, self%dsdrc)
+      call gfnff_k_dsdr(self%nat, self%nnsas, self%nnlists, self%dsoff, &
+         & self%dsdrc, self%gamsasa, self%dsdr)
+      self%csmode = 1
+   else
+      call compute_numsa(self%nat, self%nnsas, self%nnlists, xyz, self%vdwsa, &
+         & self%wrp, self%trj2, self%angWeight, self%angGrid, &
+         & self%sasa, self%dsdrt)
+      call gemv(self%dsdrt, self%gamsasa, self%dsdr)
+      self%csmode = 0
+   end if
    self%gsasa = dot(self%sasa, self%gamsasa)
 
    ! compute the HB term
@@ -703,7 +755,8 @@ end subroutine getEnergyParts
 !> Calculate derivatives of solvation energy
 subroutine addGradient(self, num, xyz, qat, qsh, gradient)
    use gfnff_solvation_solv_kernel, only : zetaP16, zetaP16o16
-   use gfnff_vecmath, only : gfnff_k_gbgrad, gfnff_k_gbhb
+   use gfnff_vecmath, only : gfnff_k_gbgrad, gfnff_k_gbhb, gfnff_k_brgemv, &
+      & gfnff_k_gbhb_c
 
    !> Error source
    character(len=*), parameter :: source = 'solv_gbsa_addGradient'
@@ -744,7 +797,12 @@ subroutine addGradient(self, num, xyz, qat, qsh, gradient)
          allocate(dEdbr(self%nat))
          gborn = gfnff_k_gbgrad(self%nat, self%xyzk, qat, self%keps, self%brad, &
             & zetaP16, zetaP16o16, gradient, dEdbr)
-         call gemv(self%brdr, dEdbr, gradient, beta=1.0_wp)
+         if (self%cbmode /= 0) then
+            call gfnff_k_brgemv(self%nat, self%xyzk, self%bfac, self%bdia, &
+               & self%bdps, dEdbr, gradient)
+         else
+            call gemv(self%brdr, dEdbr, gradient, beta=1.0_wp)
+         end if
       else
          call addGradientP16(self%nat, self%ntpair, self%ppind, self%ddpair, &
             & qat, self%keps, self%brad, self%brdr, gborn, gradient)
@@ -754,7 +812,10 @@ subroutine addGradient(self, num, xyz, qat, qsh, gradient)
    gradient = gradient + self%dsdr
 
    if (self%lhb) then
-      if (useKernels(self)) then
+      if (self%csmode /= 0) then
+         ghb = gfnff_k_gbhb_c(self%nat, qat, self%hbw, self%dhbdw, self%nnsas, &
+            & self%nnlists, self%dsoff, self%dsdrc, self%dsdrt, gradient)
+      else if (useKernels(self)) then
          ghb = gfnff_k_gbhb(self%nat, qat, self%hbw, self%dhbdw, self%dsdrt, &
             & gradient)
       else
@@ -1212,6 +1273,7 @@ pure subroutine addBornDeriv(self,q,gborn,ghb,dAmatdr,Afac)
    real(wp) :: r0vdw,r01,r02,ar02
    real(wp) :: grddbi,grddbj
    real(wp) :: dr(3),r
+   real(wp), allocatable :: dsdrt(:, :, :)
 
    egb = 0._wp
 
@@ -1229,8 +1291,22 @@ pure subroutine addBornDeriv(self,q,gborn,ghb,dAmatdr,Afac)
    end select
 
    if (self%lhb) then
-      call addHBondDeriv(self%nat, q, self%hbw, self%dhbdw, self%dsdrt, &
-         & ghb, dAmatdr)
+      if (self%csmode /= 0) then
+         ! dsdrt from its compact columns (see update_kernels)
+         allocate(dsdrt(3, self%nat, self%nat), source=0.0_wp)
+         do i = 1, self%nat
+            kk = self%dsoff(i)
+            dsdrt(:, i, i) = self%dsdrc(kk+1:kk+3)
+            do j = 1, self%nnsas(i)
+               dsdrt(:, self%nnlists(j, i), i) = self%dsdrc(kk+3*j+1:kk+3*j+3)
+            end do
+         end do
+         call addHBondDeriv(self%nat, q, self%hbw, self%dhbdw, dsdrt, &
+            & ghb, dAmatdr)
+      else
+         call addHBondDeriv(self%nat, q, self%hbw, self%dhbdw, self%dsdrt, &
+            & ghb, dAmatdr)
+      end if
    endif
 
 end subroutine addBornDeriv

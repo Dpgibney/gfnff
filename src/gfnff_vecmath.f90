@@ -31,6 +31,8 @@ module gfnff_vecmath
   public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
   public :: gfnff_k_numsa,gfnff_k_solv
   public :: gfnff_k_gbnn,gfnff_k_gbpsi,gfnff_k_gbmat,gfnff_k_gbgrad,gfnff_k_gbhb
+  public :: gfnff_k_gbcompact,gfnff_k_gbpsi_c,gfnff_k_dsdr,gfnff_k_brgemv,gfnff_k_gbexpand
+  public :: gfnff_k_gbhb_c
 
   interface
     !> x(i) = exp(x(i)) for i = 1..n, with the values of the scalar exp. Where the
@@ -249,8 +251,11 @@ module gfnff_vecmath
     !> directions of the angular grid, and gxf, gyf, gzf the same in single precision,
     !> both padded with NaN up to a multiple of 16 elements; gmax the largest length of
     !> one, gdev the largest deviation of its square from 1.
+    !> With compact 0 grads is the whole column (3*nat numbers), with compact 1 only
+    !> the atom and then its neighbours nnl(1:nno) (3*(nno+1) numbers).
     function gfnff_k_numsa(iat,nat,nno,nnl,xyz,vdwsa,trj2,rout,rin,wr,ngrid,gxs,gys,gzs,gxf,gyf,gzf, &
-       &                   angw,gmax,gdev,ah0,ah1,ah3,tolsesp,grads) bind(C,name="gfnff_k_numsa") result(sasai)
+       &                   angw,gmax,gdev,ah0,ah1,ah3,tolsesp,grads,compact) &
+       &                   bind(C,name="gfnff_k_numsa") result(sasai)
       import :: c_int,c_double,c_float
       integer(c_int),value :: iat,nat,nno,ngrid
       integer(c_int),intent(in) :: nnl(*)
@@ -258,6 +263,7 @@ module gfnff_vecmath
       real(c_float),intent(in) :: gxf(*),gyf(*),gzf(*)
       real(c_double),value :: wr,gmax,gdev,ah0,ah1,ah3,tolsesp
       real(c_double),intent(inout) :: grads(*)
+      integer(c_int),value :: compact
       real(c_double) :: sasai
     end function gfnff_k_numsa
 
@@ -322,6 +328,66 @@ module gfnff_vecmath
       real(c_double),intent(inout) :: grad(*)
       real(c_double) :: ghb
     end function gfnff_k_gbhb
+
+    !> The same without the dense arrays brdr and dsdrt (the numbers of the gemv of
+    !> the linked BLAS, see gfnff_kernels.c). gfnff_k_gbcompact: 1 if that can be done
+    !> for nat atoms, else 0 (also with GFNFF_GBDENSE=1 in the environment).
+    integer(c_int) function gfnff_k_gbcompact(nat) bind(C,name="gfnff_k_gbcompact")
+      import :: c_int
+      integer(c_int),value :: nat
+    end function gfnff_k_gbcompact
+
+    !> gfnff_k_gbpsi, but instead of brdr what makes it: bfac(nat,nat), bdia(3,nat),
+    !> bdps(nat)
+    integer(c_int) function gfnff_k_gbpsi_c(nat,xyz,lrcut,rho,vdwr,svdw,c1,alp,bet,gam,brad, &
+       &       bfac,bdia,bdps) bind(C,name="gfnff_k_gbpsi_c")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*),rho(*),vdwr(*),svdw(*)
+      real(c_double),value :: lrcut,c1,alp,bet,gam
+      real(c_double),intent(inout) :: brad(*),bfac(*),bdia(*),bdps(*)
+    end function gfnff_k_gbpsi_c
+
+    !> dsdr = dsdrt . gam from the compact columns of dsdrt: dsdrc(dsoff(i)+1:dsoff(i+1))
+    !> holds the atom i and then its neighbours nnlists(1:nnsas(i),i), three numbers
+    !> each.
+    subroutine gfnff_k_dsdr(nat,nnsas,nnlists,dsoff,dsdrc,gam,dsdr) bind(C,name="gfnff_k_dsdr")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      integer(c_int),intent(in) :: nnsas(*),nnlists(*),dsoff(*)
+      real(c_double),intent(in) :: dsdrc(*),gam(*)
+      real(c_double),intent(inout) :: dsdr(*)
+    end subroutine gfnff_k_dsdr
+
+    !> grad = grad + brdr . dedbr from bfac, bdia, bdps (gfnff_k_gbpsi_c, with the
+    !> coordinates xyz)
+    subroutine gfnff_k_brgemv(nat,xyz,bfac,bdia,bdps,dedbr,grad) bind(C,name="gfnff_k_brgemv")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*),bfac(*),bdia(*),bdps(*),dedbr(*)
+      real(c_double),intent(inout) :: grad(*)
+    end subroutine gfnff_k_brgemv
+
+    !> The whole dense dsdrt from its compact columns
+    subroutine gfnff_k_gbexpand(nat,nnsas,nnlists,dsoff,dsdrc,dsdrt) bind(C,name="gfnff_k_gbexpand")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      integer(c_int),intent(in) :: nnsas(*),nnlists(*),dsoff(*)
+      real(c_double),intent(in) :: dsdrc(*)
+      real(c_double),intent(inout) :: dsdrt(*)
+    end subroutine gfnff_k_gbexpand
+
+    !> gfnff_k_gbhb from the compact columns of dsdrt (the dense array dsdrt is
+    !> written only in rare cases, see gfnff_kernels.c)
+    function gfnff_k_gbhb_c(nat,q,hbw,dhbdw,nnsas,nnlists,dsoff,dsdrc,dsdrt,grad) &
+       &     bind(C,name="gfnff_k_gbhb_c") result(ghb)
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: q(*),hbw(*),dhbdw(*),dsdrc(*)
+      integer(c_int),intent(in) :: nnsas(*),nnlists(*),dsoff(*)
+      real(c_double),intent(inout) :: dsdrt(*),grad(*)
+      real(c_double) :: ghb
+    end function gfnff_k_gbhb_c
   end interface
 
 end module gfnff_vecmath

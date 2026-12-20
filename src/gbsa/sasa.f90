@@ -45,7 +45,7 @@ contains
 
 
 subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
-      & wrp, trj2, angWeight, angGrid, sasa, dsdrt)
+      & wrp, trj2, angWeight, angGrid, sasa, dsdrt, dsoff, dsdrc)
    use gfnff_vecmath, only : gfnff_k_numsa, gfnff_k_solv
    use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan
    use, intrinsic :: iso_c_binding, only : c_float
@@ -83,6 +83,12 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
    !> Derivative of surface area w.r.t. cartesian coordinates
    real(wp), intent(out) :: dsdrt(:, :, :)
 
+   !> With the C code only: instead of dsdrt (which is not written then) its
+   !> compact columns, dsdrc(dsoff(iat)+1:dsoff(iat+1)) the atom iat and then
+   !> its neighbours nnlists(1:nnsas(iat), iat), three numbers each
+   integer, intent(in), optional :: dsoff(:)
+   real(wp), intent(inout), optional, contiguous :: dsdrc(:)
+
    integer :: iat, jat, ip, jj, nnj, nnk, nni, nno, ngrid
    real(wp) :: rsas, sasai, xyza(3), xyzp(3), sasap, wr, wsa, drjj(3), gmax, gdev
    real(wp), allocatable :: grds(:, :), grads(:, :)
@@ -119,13 +125,19 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
          rout(iat) = sqrt(trj2(2,iat))
          rin(iat) = sqrt(trj2(1,iat))
       end do
+      if (present(dsoff) .and. present(dsdrc)) then
+         call compute_numsa_compact(nat, nnsas, nnlists, xyz, vdwsa, wrp, trj2, &
+            & rout, rin, ngrid, gxs, gys, gzs, gxf, gyf, gzf, angWeight, gmax, gdev, &
+            & sasa, dsoff, dsdrc)
+         return
+      end if
       !$omp parallel do default(none) shared(sasa, dsdrt) &
       !$omp shared(nat, vdwsa, nnsas, xyz, wrp, angWeight, nnlists, trj2) &
       !$omp shared(ngrid, gxs, gys, gzs, gxf, gyf, gzf, rout, rin, gmax, gdev) private(iat)
       do iat = 1, nat
          sasa(iat) = gfnff_k_numsa(iat, nat, nnsas(iat), nnlists(:,iat), xyz, vdwsa, &
             & trj2, rout, rin, wrp(iat), ngrid, gxs, gys, gzs, gxf, gyf, gzf, angWeight, &
-            & gmax, gdev, ah0, ah1, ah3, tolsesp, dsdrt(:,:,iat))
+            & gmax, gdev, ah0, ah1, ah3, tolsesp, dsdrt(:,:,iat), 0)
       end do
       return
    end if
@@ -185,6 +197,37 @@ subroutine compute_numsa(nat, nnsas, nnlists, xyz, vdwsa, &
    end do
 
 end subroutine compute_numsa
+
+
+!> The loop of compute_numsa over the atoms with the C code, writing the
+!> compact columns of dsdrt (see compute_numsa)
+subroutine compute_numsa_compact(nat, nnsas, nnlists, xyz, vdwsa, wrp, trj2, &
+      & rout, rin, ngrid, gxs, gys, gzs, gxf, gyf, gzf, angWeight, gmax, gdev, &
+      & sasa, dsoff, dsdrc)
+   use gfnff_vecmath, only : gfnff_k_numsa
+   use, intrinsic :: iso_c_binding, only : c_float
+   integer, intent(in) :: nat, ngrid
+   integer, intent(in) :: nnsas(:)
+   integer, intent(in) :: nnlists(:, :)
+   real(wp), intent(in) :: xyz(:, :), vdwsa(:), wrp(:), trj2(:, :)
+   real(wp), intent(in) :: rout(:), rin(:), gxs(:), gys(:), gzs(:)
+   real(c_float), intent(in) :: gxf(:), gyf(:), gzf(:)
+   real(wp), intent(in) :: angWeight(:), gmax, gdev
+   real(wp), intent(out) :: sasa(:)
+   integer, intent(in) :: dsoff(:)
+   real(wp), intent(inout), contiguous :: dsdrc(:)
+   integer :: iat
+
+   !$omp parallel do default(none) shared(sasa, dsdrc, dsoff) &
+   !$omp shared(nat, vdwsa, nnsas, xyz, wrp, angWeight, nnlists, trj2) &
+   !$omp shared(ngrid, gxs, gys, gzs, gxf, gyf, gzf, rout, rin, gmax, gdev) private(iat)
+   do iat = 1, nat
+      sasa(iat) = gfnff_k_numsa(iat, nat, nnsas(iat), nnlists(:,iat), xyz, vdwsa, &
+         & trj2, rout, rin, wrp(iat), ngrid, gxs, gys, gzs, gxf, gyf, gzf, angWeight, &
+         & gmax, gdev, ah0, ah1, ah3, tolsesp, dsdrc(dsoff(iat)+1:), 1)
+   end do
+
+end subroutine compute_numsa_compact
 
 
 pure subroutine compute_w_sp(nat,nnlists,trj2,vdwsa,xyza,nno,xyzp,sasap,grds, &
