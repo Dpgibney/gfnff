@@ -1617,14 +1617,11 @@ contains  !> MODULE PROCEDURES START HERE
     end do
 
     !> The factorization and the solve below read the upper triangle of A only. The
-    !> lower one is filled where all of A is used: for the single precision copy and
-    !> for the Born matrix that is added. Otherwise neither the lower triangle is
-    !> set nor all of A is zeroed first (the rows of the atoms set every element of
-    !> the upper triangle of their block).
+    !> lower one is filled where all of A is used: for the single precision copy.
+    !> Otherwise neither the lower triangle is set nor all of A is zeroed first (the
+    !> rows of the atoms set every element of the upper triangle of their block), and
+    !> the Born matrix is added to the upper triangle only.
     full = single
-#ifdef WITH_GBSA
-    full = full.or.allocated(gbsa)
-#endif
 
     call eeq_charges(abuf(off+1))
     deallocate (abuf,x)
@@ -1705,7 +1702,13 @@ contains  !> MODULE PROCEDURES START HERE
 
 #ifdef WITH_GBSA
         if (allocated(gbsa)) then
-          A(:n,:n) = A(:n,:n)+gbsa%bornMat(:,:)
+          if (full) then
+            A(:n,:n) = A(:n,:n)+gbsa%bornMat(:,:)
+          else
+            do i = 1,n
+              A(1:i,i) = A(1:i,i)+gbsa%bornMat(1:i,i)
+            end do
+          end if
         end if
 #endif
 
