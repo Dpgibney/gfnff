@@ -274,12 +274,14 @@ contains !> MODULE PROCEDURES START HERE
       i = ii-1
       k = i
       pp = edum(i)
+      !> both tests skip to the next pass (go to 120 / go to 140 in xtb's
+      !> original); leaving the loop instead stopped the sort early
       do j = ii,n
-        if (edum(j) .gt. pp) exit
+        if (edum(j) .gt. pp) cycle
         k = j
         pp = edum(j)
       end do
-      if (k .eq. i) exit
+      if (k .eq. i) cycle
       edum(k) = edum(i)
       edum(i) = pp
       sc1 = ind(i)
