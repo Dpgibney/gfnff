@@ -28,6 +28,7 @@ module gfnff_solvation_solv_born
    private
 
    public :: compute_bornr
+   public :: alp, bet, gam
 
    !> van der Waals to Lee-Richard's surface correction (GBOBCII parameter)
    real(wp), parameter :: alp = 1._wp

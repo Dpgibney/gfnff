@@ -32,6 +32,7 @@ module gfnff_solvation_solv_kernel
    public :: addBornMatSaltStill, addBornMatStill, addBornMatP16
    public :: addGradientSaltStill, addGradientStill, addGradientP16
    public :: addBornDerivSaltStill, addBornDerivStill
+   public :: zetaP16, zetaP16o16
 
 
    !> Possible kernels for the generalized Born model

@@ -29,6 +29,8 @@ module gfnff_vecmath
   public :: gfnff_k_es_row,gfnff_k_eeq_row,gfnff_k_d3_row,gfnff_k_d3_dense
   public :: gfnff_k_c6_row,gfnff_k_cn_grad_row,gfnff_k_batm
   public :: gfnff_k_bend,gfnff_k_tors,gfnff_k_bonded,gfnff_k_bonded_block
+  public :: gfnff_k_numsa,gfnff_k_solv
+  public :: gfnff_k_gbnn,gfnff_k_gbpsi,gfnff_k_gbmat,gfnff_k_gbgrad,gfnff_k_gbhb
 
   interface
     !> x(i) = exp(x(i)) for i = 1..n, with the values of the scalar exp. Where the
@@ -239,6 +241,85 @@ module gfnff_vecmath
     integer(c_int) function gfnff_k_bonded_block() bind(C,name="gfnff_k_bonded_block")
       import :: c_int
     end function gfnff_k_bonded_block
+
+    !> The solvent accessible surface of atom iat of the ALPB/GBSA model and its
+    !> gradient column dsdrt(:,:,iat), with the numbers of the loop over grid points
+    !> in gbsa/sasa.f90 (compute_numsa, compute_w_sp). nnl(1:nno): the neighbours of
+    !> the atom; rout, rin: sqrt of trj2(2,:) and trj2(1,:); gxs, gys, gzs: the
+    !> directions of the angular grid, padded with NaN up to a multiple of 8 elements;
+    !> gmax the largest length of one, gdev the largest deviation of its square from 1.
+    function gfnff_k_numsa(iat,nat,nno,nnl,xyz,vdwsa,trj2,rout,rin,wr,ngrid,gxs,gys,gzs,angw,gmax, &
+       &                   gdev,ah0,ah1,ah3,tolsesp,grads) bind(C,name="gfnff_k_numsa") result(sasai)
+      import :: c_int,c_double
+      integer(c_int),value :: iat,nat,nno,ngrid
+      integer(c_int),intent(in) :: nnl(*)
+      real(c_double),intent(in) :: xyz(*),vdwsa(*),trj2(*),rout(*),rin(*),gxs(*),gys(*),gzs(*),angw(*)
+      real(c_double),value :: wr,gmax,gdev,ah0,ah1,ah3,tolsesp
+      real(c_double),intent(inout) :: grads(*)
+      real(c_double) :: sasai
+    end function gfnff_k_numsa
+
+    !> 1: the ALPB/GBSA model uses gfnff_k_numsa and gfnff_k_gb*; 0 (GFNFF_SOLV=fortran
+    !> in the environment): its Fortran loops.
+    integer(c_int) function gfnff_k_solv() bind(C,name="gfnff_k_solv")
+      import :: c_int
+    end function gfnff_k_solv
+
+    !> The Born part of the ALPB/GBSA model with the P16 kernel and no salt, with the
+    !> numbers of the Fortran loops of gbsa/gbsa.f90, born.f90 and kernel.f90. The
+    !> coordinates xyz(3,nat) must be those of update. gfnff_k_gbnn: the neighbour
+    !> lists of the surface nnsas, nnlists(1:nnsas(a),a) (update_nnlist_gbsa), returns
+    !> the number of pairs within lrcut (nnlistr and ddpair are not made).
+    function gfnff_k_gbnn(nat,xyz,lrcut,srcut,nnsas,nnlists) bind(C,name="gfnff_k_gbnn") result(nnrad)
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*)
+      real(c_double),value :: lrcut,srcut
+      integer(c_int),intent(inout) :: nnsas(*),nnlists(*)
+      integer(c_int) :: nnrad
+    end function gfnff_k_gbnn
+
+    !> Born radii and their derivatives (compute_bornr)
+    !> Returns 1 where compute_psi would read r1 undefined (no earlier pair has set it
+    !> when a ji term uses the r1 of an earlier pair): the caller then uses the Fortran.
+    integer(c_int) function gfnff_k_gbpsi(nat,xyz,lrcut,rho,vdwr,svdw,c1,alp,bet,gam,brad,brdr) &
+       &       bind(C,name="gfnff_k_gbpsi")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*),rho(*),vdwr(*),svdw(*)
+      real(c_double),value :: lrcut,c1,alp,bet,gam
+      real(c_double),intent(inout) :: brad(*),brdr(*)
+    end function gfnff_k_gbpsi
+
+    !> The whole Born matrix amat(nat,nat) of the P16 kernel (0 + addBornMatP16)
+    subroutine gfnff_k_gbmat(nat,xyz,keps,brad,zo16,amat) bind(C,name="gfnff_k_gbmat")
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*),brad(*)
+      real(c_double),value :: keps,zo16
+      real(c_double),intent(inout) :: amat(*)
+    end subroutine gfnff_k_gbmat
+
+    !> addGradientP16 before its gemv: the Born energy (returned), the gradient of the
+    !> pair terms added to grad(3,nat), and dEdbr
+    function gfnff_k_gbgrad(nat,xyz,q,keps,brad,zeta,zo16,grad,dedbr) bind(C,name="gfnff_k_gbgrad") &
+       &     result(egb)
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: xyz(*),q(*),brad(*)
+      real(c_double),value :: keps,zeta,zo16
+      real(c_double),intent(inout) :: grad(*),dedbr(*)
+      real(c_double) :: egb
+    end function gfnff_k_gbgrad
+
+    !> addGradientHBond: the hydrogen-bond energy (returned), its gradient added to grad
+    function gfnff_k_gbhb(nat,q,hbw,dhbdw,dsdrt,grad) bind(C,name="gfnff_k_gbhb") result(ghb)
+      import :: c_int,c_double
+      integer(c_int),value :: nat
+      real(c_double),intent(in) :: q(*),hbw(*),dhbdw(*),dsdrt(*)
+      real(c_double),intent(inout) :: grad(*)
+      real(c_double) :: ghb
+    end function gfnff_k_gbhb
   end interface
 
 end module gfnff_vecmath

@@ -67,14 +67,20 @@ void gfnff_vpow (int n, double *x, double y);
 #define SIMD_LOOP _Pragma ("omp simd")
 #define SIMD_LOOP_SUM(v) _Pragma (K_STR (omp simd reduction (+ : v)))
 #define SIMD_LOOP_SUM2(v, w) _Pragma (K_STR (omp simd reduction (+ : v, w)))
+#define SIMD_LOOP_MIN(v) _Pragma (K_STR (omp simd reduction (min : v)))
+#define SIMD_LOOP_MAX(v) _Pragma (K_STR (omp simd reduction (max : v)))
 #elif defined(__GNUC__) && !defined(__clang__)
 #define SIMD_LOOP _Pragma ("GCC ivdep")
 #define SIMD_LOOP_SUM(v) _Pragma ("GCC ivdep")
 #define SIMD_LOOP_SUM2(v, w) _Pragma ("GCC ivdep")
+#define SIMD_LOOP_MIN(v) _Pragma ("GCC ivdep")
+#define SIMD_LOOP_MAX(v) _Pragma ("GCC ivdep")
 #else
 #define SIMD_LOOP
 #define SIMD_LOOP_SUM(v)
 #define SIMD_LOOP_SUM2(v, w)
+#define SIMD_LOOP_MIN(v)
+#define SIMD_LOOP_MAX(v)
 #endif
 
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
@@ -82,6 +88,9 @@ void gfnff_vpow (int n, double *x, double y);
 #define K_AVX2 __attribute__ ((target ("avx2")))
 #define K_AVX512 \
   __attribute__ ((target ("avx512f,avx512dq,avx512vl,avx512bw,prefer-vector-width=512")))
+#define K_AVX2_FMA __attribute__ ((target ("avx2,fma")))
+#define K_AVX512_FMA \
+  __attribute__ ((target ("avx512f,avx512dq,avx512vl,avx512bw,fma,prefer-vector-width=512")))
 #else
 #define K_MULTI 0
 #endif
@@ -1342,6 +1351,774 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
 }
 
 /* ------------------------------------------------------------------------- */
+/* The solvent accessible surface of the ALPB/GBSA model and its derivatives
+   (compute_numsa and compute_w_sp in gbsa/sasa.f90), one atom at a time.
+
+   The Fortran loop: for every grid point p of the atom (its position plus
+   rsas times a direction g of the angular grid), the product over the
+   neighbours of the list, in list order, of a factor for each neighbour whose
+   squared distance s to p is below its outer limit ro2; the point is buried
+   (factor 0, nothing added) as soon as one neighbour has s <= ri2.  For a
+   point with a product above tolsesp, the product times the grid and radial
+   weights is added to the surface, and its derivative terms to the gradient
+   column of the atom, neighbour after neighbour.
+
+   Here the same numbers in another order of work:
+   - Only neighbours that can come that close to a grid point are kept (in
+     list order): the others never pass s < ro2, and the test against the
+     distance of the two atoms leaves a wide margin for rounding.
+   - The tests s <= ri2 and s < ro2 are first made with an approximate value
+     of s - limit that costs three multiplications and additions per point
+     and neighbour, k + g.e (see numsa_body).  Its difference from s - limit
+     as the Fortran loop computes it is far below a margin M; where the
+     approximate value is within M of 0 (none such in the test molecules),
+     s as the Fortran loop computes it decides.  So every decision is the one
+     of the Fortran loop.
+   - Whether a point is buried does not depend on the order of the tests: it
+     is buried if any neighbour has s <= ri2.  Up to SA_NEAR near neighbours
+     are tried first, for all points at once (that settles most buried
+     points), then all kept neighbours for the others.
+   - For the free points, the factors and derivative terms are computed with
+     the distances of the Fortran loop, neighbour after neighbour in list
+     order, and the points are taken in their order for the product and the
+     sums.
+   The squared distances, factors and derivative terms are the same
+   expressions with the same operations in the same order (no fused
+   multiply-add), so every number is the one of the Fortran loop.  The
+   approximate values may use fused multiply-adds: they decide nothing by
+   themselves.  */
+
+#define SA_NEAR 8  /* near neighbours tried first for every point */
+#define SA_R1 3.4  /* near: those within SA_R1 bohr, then within SA_R2 */
+#define SA_R2 5.2
+
+/* the arrays of one atom: nno neighbours, ngrid grid points */
+ALWAYS_INLINE size_t
+numsa_ndouble (int nno, int ngrid)
+{
+  const size_t c = (size_t) nno + 1, g = (size_t) ngrid + 8;
+  return 16 * c + 4 * g;
+}
+
+ALWAYS_INLINE size_t
+numsa_nint (int nno, int ngrid)
+{
+  return 4 * ((size_t) nno + 1) + (size_t) ngrid + 8;
+}
+
+/* The rows of approximate values of the outer limits (one per neighbour
+   that may reach a free point): a buffer of every thread, grown as needed
+   and kept.  */
+static _Thread_local double *sa_rows;
+static _Thread_local size_t sa_nrows;
+
+/* The approximate value k + g.e for direction (gx, gy, gz) */
+#define SA_T(k, ex, ey, ez, gx, gy, gz)                                       \
+  (use_fma ? __builtin_fma ((gz), (ez),                                       \
+                            __builtin_fma ((gy), (ey),                        \
+                                           __builtin_fma ((gx), (ex), (k))))  \
+           : ((k) + (gx) * (ex) + (gy) * (ey) + (gz) * (ez)))
+
+/* Atom iat (from 0) with neighbours nnl[0..nno-1] (atom numbers from 1).
+   rout, rin: sqrt of the two limits trj2 of every atom; gxs, gys, gzs: the
+   directions of the grid, padded with numbers that are not a number up to a
+   multiple of 8; gmax the largest length of one, gdev the largest deviation
+   of its square from 1; dw and iw: work arrays of numsa_ndouble and
+   numsa_nint elements; use_fma: whether the approximate values may use fused
+   multiply-adds (a constant).  Returns the surface of the atom; grads, the
+   gradient column of the atom (3*nat), is overwritten.  */
+ALWAYS_INLINE double
+numsa_body (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,
+            cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys,
+            cdp gzs, cdp angw, double gmax, double gdev, double ah0,
+            double ah1, double ah3, double tolsesp, dp dw, int *restrict iw,
+            dp grads, const int use_fma)
+{
+  const double xa = xyz[3 * (ptrdiff_t) iat];
+  const double ya = xyz[3 * (ptrdiff_t) iat + 1];
+  const double za = xyz[3 * (ptrdiff_t) iat + 2];
+  const double rsas = vdwsa[iat];
+  const double rg = rsas * gmax, rs2 = rsas * rsas, rs2x = 2.0 * rsas;
+  const ptrdiff_t c = nno + 1, gp = ngrid + 8;
+  double *restrict fx = dw, *restrict fy = fx + c, *restrict fz = fy + c;
+  double *restrict fro = fz + c, *restrict fri = fro + c;
+  double *restrict fvd = fri + c, *restrict fbd = fvd + c;
+  double *restrict ex = fbd + c, *restrict ey = ex + c, *restrict ez = ey + c;
+  double *restrict kb = ez + c, *restrict ko = kb + c, *restrict lbo = ko + c;
+  double *restrict tgx = lbo + c, *restrict tgy = tgx + c;
+  double *restrict tgz = tgy + c;
+  double *restrict qgx = tgz + c, *restrict qgy = qgx + gp;
+  double *restrict qgz = qgy + gp, *restrict mb = qgz + gp;
+  int *restrict fid = iw, *restrict arow = fid + c, *restrict hl = arow + c;
+  int *restrict tj = hl + c, *restrict rem = tj + c;
+
+  /* The margin M of the approximate values.  Their difference from s - limit
+     of the Fortran loop comes from the rounding of the coordinates of the
+     point and of the differences (a few hundred units in the last place of
+     the largest coordinate, times the distances), and from |g|^2 - 1; M is
+     some thousand times that.  */
+  const double L = fabs (xa) + fabs (ya) + fabs (za) + 2.0 * rg + 30.0;
+  const double M = 1e-12 * L * L + rs2 * gdev;
+
+  /* the neighbours that can reach a grid point, in list order (every one is
+     written, only those are counted); fbd < 0: it can also bury one */
+  int nf = 0;
+  for (int i = 0; i < nno; i++)
+    {
+      const int ia = nnl[i] - 1;
+      const double *p = xyz + 3 * (ptrdiff_t) ia;
+      const double d2 = sqdist (xa - p[0], ya - p[1], za - p[2]);
+      const double reach = rg + rout[ia], bury = rg + rin[ia];
+      fx[nf] = p[0], fy[nf] = p[1], fz[nf] = p[2];
+      fro[nf] = trj2[2 * (ptrdiff_t) ia + 1];
+      fri[nf] = trj2[2 * (ptrdiff_t) ia];
+      fvd[nf] = vdwsa[ia], fid[nf] = ia;
+      fbd[nf] = d2 - (bury * bury * (1.0 + 1e-10) + 1e-20);
+      nf += d2 < reach * reach * (1.0 + 1e-10) + 1e-20;
+    }
+  /* With d = a - x (a the atom, x the neighbour): s = |d + rsas g|^2 =
+     |d|^2 + rsas^2 |g|^2 + 2 rsas g.d, so s - limit is about k + g.e with
+     e = 2 rsas d and k = |d|^2 + rsas^2 - limit (kb for ri2, ko for ro2).
+     key: |d|^2 of a neighbour that can bury a point, else infinity.  */
+  double *restrict key = fbd;
+  SIMD_LOOP
+  for (int i = 0; i < nf; i++)
+    {
+      const double dx = xa - fx[i], dy = ya - fy[i], dz = za - fz[i];
+      const double d2 = sqdist (dx, dy, dz);
+      ex[i] = rs2x * dx, ey[i] = rs2x * dy, ez[i] = rs2x * dz;
+      kb[i] = d2 + rs2 - fri[i];
+      ko[i] = d2 + rs2 - fro[i];
+      key[i] = fbd[i] < 0.0 ? d2 : INFINITY;
+    }
+  /* Up to SA_NEAR near ones that can bury a point (which ones does not
+     matter for the result): those within SA_R1 of the atom, then those
+     within SA_R2, in list order.  The rest of the set buries nothing.  */
+  double bex[SA_NEAR], bey[SA_NEAR], bez[SA_NEAR], bkb[SA_NEAR];
+  int sel[SA_NEAR + 1];
+  int nb = 0;
+  for (int i = 0; i < nf && nb < SA_NEAR; i++)
+    {
+      sel[nb] = i;
+      nb += key[i] < SA_R1 * SA_R1;
+    }
+  for (int i = 0; i < nf && nb < SA_NEAR; i++)
+    {
+      sel[nb] = i;
+      nb += key[i] >= SA_R1 * SA_R1 && key[i] < SA_R2 * SA_R2;
+    }
+  for (int k = 0; k < nb; k++)
+    {
+      const int i = sel[k];
+      bex[k] = ex[i], bey[k] = ey[i], bez[k] = ez[i], bkb[k] = kb[i];
+    }
+  for (int k = nb; k < SA_NEAR; k++)
+    bex[k] = bey[k] = bez[k] = 0.0, bkb[k] = 1e300;
+
+  /* Buried by a near one for sure (approximate value below -M)?  The
+     padding directions give values that are not a number, which pass no
+     comparison (here and below).  */
+  const int ngp = (ngrid + 7) & ~7;
+  SIMD_LOOP
+  for (int ip = 0; ip < ngp; ip++)
+    {
+      const double gx = gxs[ip], gy = gys[ip], gz = gzs[ip];
+      double m = 1e300;
+      for (int k = 0; k < SA_NEAR; k++)
+        {
+          const double t = SA_T (bkb[k], bex[k], bey[k], bez[k], gx, gy, gz);
+          m = t < m ? t : m;
+        }
+      mb[ip] = m;
+    }
+  /* the other points (every one is written, only those are counted),
+     padded to a multiple of 8 */
+  int nr = 0;
+  for (int ip = 0; ip < ngrid; ip++)
+    {
+      rem[nr] = ip, qgx[nr] = gxs[ip], qgy[nr] = gys[ip], qgz[nr] = gzs[ip];
+      nr += !(mb[ip] < -M);
+    }
+  int nrp = (nr + 7) & ~7;
+  for (int r = nr; r < nrp; r++)
+    qgx[r] = qgy[r] = qgz[r] = NAN;
+  /* the smallest approximate value of all neighbours for them */
+  for (int r = 0; r < nrp; r++)
+    mb[r] = 1e300;
+  for (int i = 0; i < nf; i++)
+    {
+      const double kbi = kb[i], exi = ex[i], eyi = ey[i], ezi = ez[i];
+      SIMD_LOOP
+      for (int r = 0; r < nrp; r++)
+        {
+          const double t = SA_T (kbi, exi, eyi, ezi, qgx[r], qgy[r], qgz[r]);
+          mb[r] = t < mb[r] ? t : mb[r];
+        }
+    }
+  /* free for sure (above M), buried for sure (below -M); else the
+     distances of the Fortran loop decide */
+  int nfree = 0;
+  for (int r = 0; r < nr; r++)
+    {
+      const double m = mb[r];
+      int fr = m > M;
+      if (!fr && !(m < -M))
+        {
+          const int ip = rem[r];
+          const double px = xa + rsas * gxs[ip], py = ya + rsas * gys[ip];
+          const double pz = za + rsas * gzs[ip];
+          fr = 1;
+          for (int i = 0; i < nf; i++)
+            if (sqdist (px - fx[i], py - fy[i], pz - fz[i]) <= fri[i])
+              {
+                fr = 0;
+                break;
+              }
+        }
+      rem[nfree] = rem[r], qgx[nfree] = qgx[r], qgy[nfree] = qgy[r];
+      qgz[nfree] = qgz[r];
+      nfree += fr;
+    }
+  nr = nfree;
+  nrp = (nr + 7) & ~7;
+  for (int r = nr; r < nrp; r++)
+    qgx[r] = qgy[r] = qgz[r] = NAN;
+
+  /* Outer limits.  The neighbours that may come within the outer limit of
+     a free point: not those for which a lower bound of the approximate value
+     over the box of the free directions is above 2 M (the rounding of the
+     bound is far below M); of the others, those with an approximate value
+     below M for a free point.  Their rows of approximate values are kept, in
+     list order (arow: the neighbour of a row).  */
+  double gxl = INFINITY, gxh = -INFINITY, gyl = INFINITY, gyh = -INFINITY;
+  double gzl = INFINITY, gzh = -INFINITY;
+  for (int r = 0; r < nr; r++)
+    {
+      gxl = qgx[r] < gxl ? qgx[r] : gxl, gxh = qgx[r] > gxh ? qgx[r] : gxh;
+      gyl = qgy[r] < gyl ? qgy[r] : gyl, gyh = qgy[r] > gyh ? qgy[r] : gyh;
+      gzl = qgz[r] < gzl ? qgz[r] : gzl, gzh = qgz[r] > gzh ? qgz[r] : gzh;
+    }
+  SIMD_LOOP
+  for (int i = 0; i < nf; i++)
+    {
+      const double ax = gxl * ex[i], bx = gxh * ex[i];
+      const double ay = gyl * ey[i], by = gyh * ey[i];
+      const double az = gzl * ez[i], bz = gzh * ez[i];
+      lbo[i] = ko[i] + ((ax < bx ? ax : bx) + (ay < by ? ay : by)
+                        + (az < bz ? az : bz));
+    }
+  const size_t need = (size_t) nf * (size_t) nrp;
+  if (need > sa_nrows)
+    {
+      free (sa_rows);
+      sa_nrows = need > 2 * sa_nrows ? need : 2 * sa_nrows;
+      sa_rows = malloc (sa_nrows * sizeof (double));
+      if (!sa_rows)
+        abort ();
+    }
+  double *restrict ttm = sa_rows;
+  int na = 0;
+  for (int i = 0; i < nf; i++)
+    {
+      if (lbo[i] > 2.0 * M)
+        continue;
+      const double koi = ko[i], exi = ex[i], eyi = ey[i], ezi = ez[i];
+      double *restrict row = ttm + (size_t) na * nrp;
+      double mn = 1e300;
+      SIMD_LOOP_MIN (mn)
+      for (int r = 0; r < nrp; r++)
+        {
+          const double t = SA_T (koi, exi, eyi, ezi, qgx[r], qgy[r], qgz[r]);
+          row[r] = t;
+          mn = t < mn ? t : mn;
+        }
+      arow[na] = i;
+      na += mn < M;
+    }
+
+  /* The free points in order.  Their factors and derivative terms in list
+     order (the rows are; within the outer limit by the distance of the
+     Fortran loop), the product in that order; then the surface and the
+     gradient column as the Fortran loop forms them.  The column of the atom
+     itself is summed in registers (no neighbour is the atom itself).  */
+  memset (grads, 0, 3 * (size_t) nat * sizeof (double));
+  double sasai = 0.0, ga0 = 0.0, ga1 = 0.0, ga2 = 0.0;
+  for (int r = 0; r < nr; r++)
+    {
+      int nh = 0;
+      for (int k = 0; k < na; k++)
+        {
+          hl[nh] = k;
+          nh += ttm[(size_t) k * nrp + r] < M;
+        }
+      const int ip = rem[r];
+      double sasap = 1.0;
+      int nt = 0;
+      if (nh > 0)
+        {
+          const double px = xa + rsas * gxs[ip], py = ya + rsas * gys[ip];
+          const double pz = za + rsas * gzs[ip];
+          for (int h = 0; h < nh; h++)
+            {
+              const int i = arow[hl[h]];
+              const double tx = px - fx[i], ty = py - fy[i], tz = pz - fz[i];
+              const double t2 = sqdist (tx, ty, tz);
+              if (!(t2 < fro[i]))
+                continue;
+              const double sqtj = sqrt_nn (t2);
+              const double uj = sqtj - fvd[i];
+              const double ah3uj2 = ah3 * uj * uj;
+              double dsasaij = ah1 + 3.0 * ah3uj2;
+              const double sasaij = ah0 + (ah1 + ah3uj2) * uj;
+              sasap = sasap * sasaij;
+              dsasaij = dsasaij / (sasaij * sqtj);
+              tj[nt] = 3 * fid[i];
+              tgx[nt] = dsasaij * tx, tgy[nt] = dsasaij * ty;
+              tgz[nt] = dsasaij * tz;
+              nt++;
+            }
+        }
+      if (!(sasap > tolsesp))
+        continue;
+      const double wsa = angw[ip] * wr * sasap;
+      sasai = sasai + wsa;
+      for (int k = 0; k < nt; k++)
+        {
+          const ptrdiff_t j = tj[k];
+          const double drx = wsa * tgx[k], dry = wsa * tgy[k];
+          const double drz = wsa * tgz[k];
+          ga0 += drx, ga1 += dry, ga2 += drz;
+          grads[j] -= drx, grads[j + 1] -= dry, grads[j + 2] -= drz;
+        }
+    }
+  grads[3 * (ptrdiff_t) iat] = ga0;
+  grads[3 * (ptrdiff_t) iat + 1] = ga1;
+  grads[3 * (ptrdiff_t) iat + 2] = ga2;
+  return sasai;
+}
+
+/* ------------------------------------------------------------------------- */
+/* The Born part of the ALPB/GBSA model with the P16 kernel and no salt
+   (gbsa/gbsa.f90, gbsa/born.f90, gbsa/kernel.f90): the neighbour lists of the
+   surface, the Born radii and their derivatives, the Born matrix, and the
+   gradients of the Born energy and of the hydrogen-bond term.
+
+   The Fortran loops go over the pairs (i, j), j < i, of the pair list ppind,
+   which gbsa.f90 makes in this order: row i of pairs (i, 1), ..., (i, i - 1)
+   after row i - 1.  Here the pairs are taken in the same order, one row at a
+   time: the terms of a row are vector code, and every sum is then formed in
+   the order of the Fortran loop.  The difference vector of a pair and its
+   length are computed as update_nnlist_gbsa computes them (the Fortran loops
+   read them from ddpair, which holds the same numbers).  */
+
+/* first pair of row i */
+#define GB_ROW(i) ((size_t) (i) * (size_t) ((i) - 1) / 2)
+
+/* The neighbours of every atom within the cutoff of the surface (and of the
+   Born radii), nnlists(1:nnsas(a), a), and the number of pairs within the
+   cutoff of the Born radii.  update_nnlist_gbsa_sequential appends j to the
+   list of i and i to that of j while it goes through the pairs (i, j) in
+   order, which gives every list in ascending order: that is how it is made
+   here, one atom at a time.  The square of a distance does not depend on the
+   order of the two atoms.  The rest of nnlists, and nnlistr and ddpair, are
+   not written (only the Fortran loops read them).  */
+ALWAYS_INLINE int
+gbnn_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, double srcut2,
+           int *restrict nnsas, int *restrict nnlists, dp d2)
+{
+  int nrad = 0;
+  for (int a = 0; a < nat; a++)
+    {
+      const double xa = xs[a], ya = ys[a], za = zs[a];
+      SIMD_LOOP
+      for (int b = 0; b < nat; b++)
+        {
+          const double dx = xa - xs[b], dy = ya - ys[b], dz = za - zs[b];
+          d2[b] = dx * dx + dy * dy + dz * dz;
+        }
+      int *restrict l = nnlists + (size_t) a * nat;
+      int n = 0, nr = 0;
+      for (int b = 0; b < nat; b++)
+        {
+          const int in = d2[b] < lrcut2 && b != a;
+          l[n] = b + 1;
+          n += in && d2[b] < srcut2;
+          nr += in && b < a;
+        }
+      nnsas[a] = n;
+      nrad += nr;
+    }
+  return nrad;
+}
+
+/* Work of gbpsi_body, in numbers of doubles */
+static size_t
+gbpsi_ndouble (int nat)
+{
+  return 16 * (size_t) nat + 2 * GB_ROW (nat);
+}
+
+/* The Born radii brad and their derivatives brdr(3, nat, nat), as
+   compute_bornr with compute_psi.  psi(i) and dpsitr(:, i) are sums over the
+   pairs within the cutoff in the order of the pair list; brdr(:, j, i) is
+   (0 - dg*dr)*dpsi(i), (0 + dg*dr)*dpsi(i) or, where no pair term writes it,
+   0*dpsi(i); the diagonal is dpsitr(:, i)*dpsi(i).  The terms of a pair use
+   log of the C library, as the Fortran loop.  Where the spheres overlap one
+   way only and the ij term is skipped (case 1 of compute_psi), the ji term
+   uses r1 of an earlier pair: that is reproduced too.  If no earlier pair
+   has set r1, the Fortran reads it undefined: then 1 is returned (else 0),
+   and the caller is to use the Fortran routine instead.  */
+ALWAYS_INLINE int
+gbpsi_body (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,
+            cdp svdw, double c1, double alp, double bet, double gam, dp brad,
+            dp brdr, dp w)
+{
+  const size_t np = GB_ROW (nat);
+  dp psi = w, dpx = psi + nat, dpy = dpx + nat, dpz = dpy + nat;
+  dp dpsi = dpz + nat, rh1 = dpsi + nat;
+  dp rr = rh1 + nat, r1b = rr + nat, kd = r1b + nat, st = kd + nat;
+  dp ai = st + nat, aj = ai + nat, li = aj + nat, lj = li + nat;
+  dp gi = lj + nat, gj = gi + nat;
+  dp dgi = gj + nat, dgj = dgi + np;
+  for (int a = 0; a < nat; a++)
+    {
+      psi[a] = 0.0;
+      dpx[a] = 0.0;
+      dpy[a] = 0.0;
+      dpz[a] = 0.0;
+      rh1[a] = 1.0 / vdwr[a];
+    }
+  double r1last = 0.0; /* r1 of the Fortran loop */
+  int r1set = 0, undef = 0;
+  for (int i = 1; i < nat; i++)
+    {
+      const double xi = xs[i], yi = ys[i], zi = zs[i];
+      const double rhoi = rho[i], rvi = vdwr[i], rh1i = rh1[i];
+      dp dgir = dgi + GB_ROW (i), dgjr = dgj + GB_ROW (i);
+      /* distances, and the arguments of the logarithms; kd: 0 beyond the
+         cutoff, 1 two logarithms, 2 one (case 0 with equal radii) */
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double dx = xi - xs[j], dy = yi - ys[j], dz = zi - zs[j];
+          const double dr2 = dx * dx + dy * dy + dz * dz;
+          const double r = sqrt_nn (dr2);
+          const double rhoj = rho[j], rvj = vdwr[j];
+          const int ovij = !(r >= rvi + rhoj), ovji = !(r >= rhoi + rvj);
+          const int eq = fabs (rhoi - rhoj) < 1.0e-8;
+          const double api = r + rhoj, ami = r - rhoj;
+          const double apj = r + rhoi, amj = r - rhoi;
+          rr[j] = r;
+          kd[j] = dr2 < lrcut2 ? (!ovij && !ovji && eq ? 2.0 : 1.0) : 0.0;
+          ai[j] = ovij ? api * rh1i : ami / api;
+          aj[j] = ovji ? apj * rh1[j] : amj / apj;
+        }
+      for (int j = 0; j < i; j++)
+        {
+          li[j] = kd[j] != 0.0 ? log (ai[j]) : 0.0;
+          lj[j] = kd[j] == 1.0 ? log (aj[j]) : 0.0;
+        }
+      /* the terms of every pair: g and dg for i (rhoj, rvdwi) and for j
+         (rhoi, rvdwj), 0 where the Fortran loop has none; st: 1 the pair
+         sets r1, 2 its ji term uses r1 of an earlier pair */
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double r = rr[j];
+          const double rhoj = rho[j], rvj = vdwr[j], rh1j = rh1[j];
+          const int in = kd[j] != 0.0;
+          const int ovij = !(r >= rvi + rhoj), ovji = !(r >= rhoi + rvj);
+          const int same = kd[j] == 2.0;
+          const double r1 = 1.0 / r;
+          const double r12 = 0.5 * r1;
+          const double r24 = r12 * r12;
+          /* term of i, spheres apart */
+          const double api = r + rhoj, ami = r - rhoj;
+          const double abi = api * ami, rhabi = rhoj / abi;
+          const double lnabi = 0.5 * li[j] * r1;
+          const double gin = rhabi + lnabi;
+          const double dgin = -2.0 * rhabi / abi + (rhabi - lnabi) * r1 * r1;
+          /* term of i, spheres overlap */
+          const double rhr1i = 1.0 / api, aprh1i = api * rh1i;
+          const double gio
+            = rh1i - rhr1i + r12 * (0.5 * ami * (rhr1i - rh1i * aprh1i) - li[j]);
+          const double dgio
+            = (rhr1i * rhr1i * (1.0 - 0.25 * ami * r1 * (1.0 + aprh1i * aprh1i))
+               + rhoj * r24 * (rhr1i - rh1i * aprh1i)
+               + r12 * (r1 * li[j] - rhr1i))
+              * r1;
+          /* term of j, spheres apart */
+          const double apj = r + rhoi, amj = r - rhoi;
+          const double abj = apj * amj, rhabj = rhoi / abj;
+          const double lnabj = 0.5 * lj[j] * r1;
+          const double gjn = rhabj + lnabj;
+          const double dgjn = -2.0 * rhabj / abj + (rhabj - lnabj) * r1 * r1;
+          /* term of j, spheres overlap */
+          const double rhr1j = 1.0 / apj, aprh1j = apj * rh1j;
+          const double gjo
+            = rh1j - rhr1j + r12 * (0.5 * amj * (rhr1j - rh1j * aprh1j) - lj[j]);
+          const double dgjo
+            = (rhr1j * rhr1j * (1.0 - 0.25 * amj * r1 * (1.0 + aprh1j * aprh1j))
+               + rhoi * r24 * (rhr1j - rh1j * aprh1j)
+               + r12 * (r1 * lj[j] - rhr1j))
+              * r1;
+          const int condi = api > rvi, condj = apj > rvj;
+          const int hasi = in && (!ovij || condi);
+          const int hasj = in && (!ovji || condj);
+          gi[j] = hasi ? (ovij ? gio : gin) : 0.0;
+          dgir[j] = hasi ? (ovij ? dgio : dgin) : 0.0;
+          gj[j] = hasj ? (same ? gin : (ovji ? gjo : gjn)) : 0.0;
+          dgjr[j] = hasj ? (same ? dgin : (ovji ? dgjo : dgjn)) : 0.0;
+          r1b[j] = r1;
+          st[j] = !in ? 0.0
+                  : (!ovij || condi || (ovji && condj)) ? 1.0
+                  : (!ovji ? 2.0 : 0.0);
+        }
+      /* r1 of the Fortran loop, and the ji terms that use an earlier one */
+      double stmax = 0.0;
+      SIMD_LOOP_MAX (stmax)
+      for (int j = 0; j < i; j++)
+        stmax = stmax > st[j] ? stmax : st[j];
+      if (stmax == 2.0)
+        {
+          for (int j = 0; j < i; j++)
+            if (st[j] == 1.0)
+              {
+                r1last = r1b[j];
+                r1set = 1;
+              }
+            else if (st[j] == 2.0)
+              {
+                undef |= !r1set;
+                const double r = rr[j];
+                const double ap = r + rhoi, am = r - rhoi;
+                const double ab = ap * am, rhab = rhoi / ab;
+                const double lnab = 0.5 * lj[j] * r1last;
+                gj[j] = rhab + lnab;
+                dgjr[j] = -2.0 * rhab / ab + (rhab - lnab) * r1last * r1last;
+              }
+        }
+      else
+        for (int j = i - 1; j >= 0; j--)
+          if (st[j] == 1.0)
+            {
+              r1last = r1b[j];
+              r1set = 1;
+              break;
+            }
+      /* psi and dpsitr: the terms of i in order, then those of the atoms j
+         (one each) */
+      double acc = psi[i], ax = dpx[i], ay = dpy[i], az = dpz[i];
+      for (int j = 0; j < i; j++)
+        {
+          const double dg = dgir[j];
+          acc = acc + gi[j];
+          ax = ax + dg * (xi - xs[j]);
+          ay = ay + dg * (yi - ys[j]);
+          az = az + dg * (zi - zs[j]);
+        }
+      psi[i] = acc;
+      dpx[i] = ax;
+      dpy[i] = ay;
+      dpz[i] = az;
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double dg = dgjr[j];
+          psi[j] = psi[j] + gj[j];
+          dpx[j] = dpx[j] - dg * (xi - xs[j]);
+          dpy[j] = dpy[j] - dg * (yi - ys[j]);
+          dpz[j] = dpz[j] - dg * (zi - zs[j]);
+        }
+    }
+  /* Born radii, and the factors of the columns of brdr (compute_bornr) */
+  for (int a = 0; a < nat; a++)
+    {
+      double br = psi[a];
+      const double svdwi = svdw[a], vdwri = vdwr[a];
+      const double s1 = 1.0 / svdwi, v1 = 1.0 / vdwri, s2 = 0.5 * svdwi;
+      br = br * s2;
+      double arg2 = br * (gam * br - bet);
+      const double arg = br * (alp + arg2);
+      arg2 = 2.0 * arg2 + alp + gam * br * br;
+      const double th = tanh (arg), ch = cosh (arg);
+      br = 1.0 / (s1 - v1 * th);
+      br = c1 * br;
+      double dps = ch * (s1 - v1 * th);
+      dps = s2 * v1 * arg2 / (dps * dps);
+      dps = c1 * dps;
+      brad[a] = br;
+      dpsi[a] = dps;
+    }
+  /* brdr, every element once: in row i of pairs, column i above the
+     diagonal, the diagonal, and row i of the columns j < i */
+  const size_t m = 3 * (size_t) nat;
+  for (int i = 0; i < nat; i++)
+    {
+      const double xi = xs[i], yi = ys[i], zi = zs[i], dpi = dpsi[i];
+      cdp dgir = dgi + GB_ROW (i), dgjr = dgj + GB_ROW (i);
+      dp col = brdr + m * i;
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double dg = dgir[j];
+          col[3 * j] = (0.0 - dg * (xi - xs[j])) * dpi;
+          col[3 * j + 1] = (0.0 - dg * (yi - ys[j])) * dpi;
+          col[3 * j + 2] = (0.0 - dg * (zi - zs[j])) * dpi;
+        }
+      col[3 * i] = dpx[i] * dpi;
+      col[3 * i + 1] = dpy[i] * dpi;
+      col[3 * i + 2] = dpz[i] * dpi;
+      for (int j = 0; j < i; j++)
+        {
+          const double dg = dgjr[j], dpj = dpsi[j];
+          dp e = brdr + m * j + 3 * (size_t) i;
+          e[0] = (0.0 + dg * (xi - xs[j])) * dpj;
+          e[1] = (0.0 + dg * (yi - ys[j])) * dpj;
+          e[2] = (0.0 + dg * (zi - zs[j])) * dpj;
+        }
+    }
+  return undef;
+}
+
+/* The Born matrix of the P16 kernel, written whole (update sets it to 0 and
+   addBornMatP16 adds to it): Amat(i, j) = Amat(j, i) = keps*dfgb + 0, and
+   0 + keps/brad(i) on the diagonal.  */
+ALWAYS_INLINE void
+gbmat_body (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad,
+            double zo16, dp amat, dp v)
+{
+  for (int i = 1; i < nat; i++)
+    {
+      const double xi = xs[i], yi = ys[i], zi = zs[i], bi = brad[i];
+      dp coli = amat + (size_t) i * nat;
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double dx = xi - xs[j], dy = yi - ys[j], dz = zi - zs[j];
+          const double r1 = sqrt_nn (dx * dx + dy * dy + dz * dz);
+          const double ab = sqrt_nn (bi * brad[j]);
+          double arg = ab / (ab + zo16 * r1);
+          arg = arg * arg;
+          arg = arg * arg;
+          arg = arg * arg;
+          arg = arg * arg;
+          const double fgb = r1 + ab * arg;
+          const double dfgb = 1.0 / fgb;
+          const double e = keps * dfgb + 0.0;
+          v[j] = e;
+          coli[j] = e;
+        }
+      for (int j = 0; j < i; j++)
+        amat[(size_t) j * nat + i] = v[j];
+    }
+  for (int i = 0; i < nat; i++)
+    {
+      const double bp = 1.0 / brad[i];
+      amat[(size_t) i * nat + i] = 0.0 + keps * bp;
+    }
+}
+
+/* The Born energy of the P16 kernel and its gradient without the term of
+   the derivatives of the Born radii (addGradientP16 before its gemv):
+   adds to grad(3, nat), writes dEdbr, returns the energy.  */
+ALWAYS_INLINE double
+gbgrad_body (int nat, cdp xs, cdp ys, cdp zs, cdp q, double keps, cdp brad,
+             double zeta, double zo16, dp grad, dp dedbr, dp w)
+{
+  dp e = w, gx = e + nat, gy = gx + nat, gz = gy + nat;
+  dp di = gz + nat, dj = di + nat;
+  double egb = 0.0;
+  for (int a = 0; a < nat; a++)
+    dedbr[a] = 0.0;
+  for (int i = 1; i < nat; i++)
+    {
+      const double xi = xs[i], yi = ys[i], zi = zs[i];
+      const double qi = q[i], bi = brad[i];
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          const double dx = xi - xs[j], dy = yi - ys[j], dz = zi - zs[j];
+          const double r1 = sqrt_nn (dx * dx + dy * dy + dz * dz);
+          const double qq = qi * q[j];
+          const double ab = sqrt_nn (bi * brad[j]);
+          const double arg1 = ab / (ab + zo16 * r1);
+          double arg16 = arg1 * arg1;
+          arg16 = arg16 * arg16;
+          arg16 = arg16 * arg16;
+          arg16 = arg16 * arg16;
+          const double fgb = r1 + ab * arg16;
+          const double dfgb = 1.0 / fgb;
+          const double dfgb2 = dfgb * dfgb;
+          e[j] = qq * keps * dfgb;
+          const double ap = (1.0 - zeta * arg1 * arg16) * dfgb2;
+          gx[j] = ap * dx * keps / r1 * qq;
+          gy[j] = ap * dy * keps / r1 * qq;
+          gz[j] = ap * dz * keps / r1 * qq;
+          const double bp
+            = -0.5 * (r1 * zeta / ab * arg1 + 1.0) / ab * arg16 * dfgb2;
+          di[j] = brad[j] * bp * keps * qq;
+          dj[j] = bi * bp * keps * qq;
+        }
+      double gxi = grad[3 * i], gyi = grad[3 * i + 1], gzi = grad[3 * i + 2];
+      double dei = dedbr[i];
+      for (int j = 0; j < i; j++)
+        {
+          egb = egb + e[j];
+          gxi = gxi - gx[j];
+          gyi = gyi - gy[j];
+          gzi = gzi - gz[j];
+          dei = dei + di[j];
+        }
+      grad[3 * i] = gxi;
+      grad[3 * i + 1] = gyi;
+      grad[3 * i + 2] = gzi;
+      dedbr[i] = dei;
+      SIMD_LOOP
+      for (int j = 0; j < i; j++)
+        {
+          grad[3 * j] = grad[3 * j] + gx[j];
+          grad[3 * j + 1] = grad[3 * j + 1] + gy[j];
+          grad[3 * j + 2] = grad[3 * j + 2] + gz[j];
+          dedbr[j] = dedbr[j] + dj[j];
+        }
+    }
+  for (int a = 0; a < nat; a++)
+    {
+      const double bp = 1.0 / brad[a];
+      const double qq = q[a] * bp;
+      egb = egb + 0.5 * q[a] * qq * keps;
+      const double dedbri = -0.5 * keps * qq * bp;
+      dedbr[a] = dedbr[a] + dedbri * q[a];
+    }
+  return egb;
+}
+
+/* The hydrogen-bond energy, and its gradient added to grad(3, nat)
+   (addGradientHBond): the column of atom i of dsdrt(3, nat, nat) times
+   dhbdw(i)*q(i)*q(i), for i in order.  */
+ALWAYS_INLINE double
+gbhb_body (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
+{
+  double ghb = 0.0;
+  for (int i = 0; i < nat; i++)
+    ghb = ghb + hbw[i] * (q[i] * q[i]);
+  const size_t m = 3 * (size_t) nat;
+  for (int i = 0; i < nat; i++)
+    {
+      double d = dhbdw[i];
+      if (fabs (d) <= 0.0)
+        continue;
+      d = d * q[i] * q[i];
+      cdp col = dsdrt + m * i;
+      SIMD_LOOP
+      for (size_t k = 0; k < m; k++)
+        grad[k] = grad[k] + col[k] * d;
+    }
+  return ghb;
+}
+
+/* ------------------------------------------------------------------------- */
 /* The versions and the choice between them.  */
 
 #define P_DIST                                                                \
@@ -1411,6 +2188,34 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   (int m, double xi, double yi, double zi, cdp xj, cdp yj, cdp zj, cdp r,     \
    cdp r0, cdp f, dp ex, dp px, dp py, dp pz)
 #define A_CNG (m, xi, yi, zi, xj, yj, zj, r, r0, f, ex, px, py, pz)
+#define P_NUMSA                                                               \
+  (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa, cdp trj2,          \
+   cdp rout, cdp rin, double wr, int ngrid, cdp gxs, cdp gys, cdp gzs,        \
+   cdp angw, double gmax, double gdev, double ah0, double ah1, double ah3,    \
+   double tolsesp, dp dw, int *restrict iw, dp grads)
+#define A_NUMSA(f)                                                            \
+  (iat, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr, ngrid, gxs, gys, gzs, \
+   angw, gmax, gdev, ah0, ah1, ah3, tolsesp, dw, iw, grads, f)
+#define P_GBNN                                                                \
+  (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, double srcut2,             \
+   int *restrict nnsas, int *restrict nnlists, dp d2)
+#define A_GBNN (nat, xs, ys, zs, lrcut2, srcut2, nnsas, nnlists, d2)
+#define P_GBPSI                                                               \
+  (int nat, cdp xs, cdp ys, cdp zs, double lrcut2, cdp rho, cdp vdwr,         \
+   cdp svdw, double c1, double alp, double bet, double gam, dp brad,          \
+   dp brdr, dp w)
+#define A_GBPSI                                                               \
+  (nat, xs, ys, zs, lrcut2, rho, vdwr, svdw, c1, alp, bet, gam, brad, brdr, w)
+#define P_GBMAT                                                               \
+  (int nat, cdp xs, cdp ys, cdp zs, double keps, cdp brad, double zo16,       \
+   dp amat, dp v)
+#define A_GBMAT (nat, xs, ys, zs, keps, brad, zo16, amat, v)
+#define P_GBGRAD                                                              \
+  (int nat, cdp xs, cdp ys, cdp zs, cdp q, double keps, cdp brad,             \
+   double zeta, double zo16, dp grad, dp dedbr, dp w)
+#define A_GBGRAD (nat, xs, ys, zs, q, keps, brad, zeta, zo16, grad, dedbr, w)
+#define P_GBHB (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
+#define A_GBHB (nat, q, hbw, dhbdw, dsdrt, grad)
 
 /* one version of every kernel: SFX is the suffix of the names, ATTR the
    instruction set */
@@ -1428,11 +2233,17 @@ tors_body (int n, cip tlist, cdp vtors, cdp xyz, cdp rcov, double atcut,
   ATTR static void bend##SFX P_BEND { bend_body A_BEND; }                     \
   ATTR static void tors##SFX P_TORS { tors_body A_TORS; }                     \
   ATTR static void hb_pairs##SFX P_HBP { hb_pairs_body A_HBP; }               \
+  ATTR static int gbnn##SFX P_GBNN { return gbnn_body A_GBNN; }               \
+  ATTR static int gbpsi##SFX P_GBPSI { return gbpsi_body A_GBPSI; }                 \
+  ATTR static void gbmat##SFX P_GBMAT { gbmat_body A_GBMAT; }                 \
+  ATTR static double gbgrad##SFX P_GBGRAD { return gbgrad_body A_GBGRAD; }    \
+  ATTR static double gbhb##SFX P_GBHB { return gbhb_body A_GBHB; }            \
   static const struct kernels kernels##SFX                                    \
     = { dist_row##SFX, rep_dense##SFX,   rep_list##SFX, es_row##SFX,          \
         eeq_row##SFX,  d3_row##SFX,      d3_dense##SFX, c6_row##SFX,          \
         cn_grad_row##SFX, batm##SFX,     bend##SFX,     tors##SFX,            \
-        hb_pairs##SFX };
+        hb_pairs##SFX, numsa##SFX,       gbnn##SFX,     gbpsi##SFX,           \
+        gbmat##SFX,    gbgrad##SFX,      gbhb##SFX };
 
 struct kernels
 {
@@ -1449,7 +2260,25 @@ struct kernels
   void (*bend) P_BEND;
   void (*tors) P_TORS;
   void (*hb_pairs) P_HBP;
+  double (*numsa) P_NUMSA;
+  int (*gbnn) P_GBNN;
+  int (*gbpsi) P_GBPSI;
+  void (*gbmat) P_GBMAT;
+  double (*gbgrad) P_GBGRAD;
+  double (*gbhb) P_GBHB;
 };
+
+/* The surface kernel by itself: its approximate values may use fused
+   multiply-adds (the other kernels are compiled without them).  */
+static double numsa_base P_NUMSA { return numsa_body A_NUMSA (0); }
+#if K_MULTI
+K_AVX2_FMA static double numsa_avx2 P_NUMSA { return numsa_body A_NUMSA (1); }
+K_AVX512_FMA static double
+numsa_avx512 P_NUMSA
+{
+  return numsa_body A_NUMSA (1);
+}
+#endif
 
 K_VERSION (_base, )
 #if K_MULTI
@@ -1476,6 +2305,8 @@ kernels_choose (void)
         max = 1;
     }
   __builtin_cpu_init ();
+  if (!__builtin_cpu_supports ("fma"))
+    max = 0; /* (every processor with AVX2 known has it) */
   if (max >= 2 && __builtin_cpu_supports ("avx512f")
       && __builtin_cpu_supports ("avx512dq")
       && __builtin_cpu_supports ("avx512vl")
@@ -1640,4 +2471,124 @@ gfnff_k_bonded (void)
       on = !(s != NULL && strcmp (s, "fortran") == 0);
     }
   return on;
+}
+
+/* The surface of atom iat (from 1) of the ALPB/GBSA model and its gradient
+   column (see numsa_body); the work arrays are taken from the stack if they
+   are small.  */
+double
+gfnff_k_numsa (int iat, int nat, int nno, cip nnl, cdp xyz, cdp vdwsa,
+               cdp trj2, cdp rout, cdp rin, double wr, int ngrid, cdp gxs,
+               cdp gys, cdp gzs, cdp angw, double gmax, double gdev,
+               double ah0, double ah1, double ah3, double tolsesp, dp grads)
+{
+  enum { ND = 6144, NI = 1536 };
+  double dbuf[ND];
+  int ibuf[NI];
+  const size_t nd = numsa_ndouble (nno, ngrid), ni = numsa_nint (nno, ngrid);
+  double *dw = nd <= ND ? dbuf : malloc (nd * sizeof (double));
+  int *iw = ni <= NI ? ibuf : malloc (ni * sizeof (int));
+  if (!dw || !iw)
+    abort ();
+  const double s
+    = K->numsa (iat - 1, nat, nno, nnl, xyz, vdwsa, trj2, rout, rin, wr,
+                ngrid, gxs, gys, gzs, angw, gmax, gdev, ah0, ah1, ah3,
+                tolsesp, dw, iw, grads);
+  if (dw != dbuf)
+    free (dw);
+  if (iw != ibuf)
+    free (iw);
+  return s;
+}
+
+/* 1: the solvation model uses the kernels of this file (gfnff_k_numsa and
+   gfnff_k_gb*); 0, with GFNFF_SOLV=fortran in the environment: its Fortran
+   loops, for comparisons.  */
+int
+gfnff_k_solv (void)
+{
+  static int on = -1;
+  if (on < 0)
+    {
+      const char *s = getenv ("GFNFF_SOLV");
+      on = !(s != NULL && strcmp (s, "fortran") == 0);
+    }
+  return on;
+}
+
+/* The coordinates xyz(3, nat) as three arrays, followed by room for extra
+   more numbers.  */
+static double *
+gb_soa (int nat, cdp xyz, size_t extra)
+{
+  double *w = malloc ((3 * (size_t) nat + extra) * sizeof (double));
+  if (!w)
+    abort ();
+  for (int a = 0; a < nat; a++)
+    {
+      w[a] = xyz[3 * a];
+      w[nat + a] = xyz[3 * a + 1];
+      w[2 * nat + a] = xyz[3 * a + 2];
+    }
+  return w;
+}
+
+/* The Born part of the ALPB/GBSA model (see gbnn_body and what follows it):
+   the neighbour lists of the surface, returning the number of pairs within
+   the cutoff of the Born radii.  */
+int
+gfnff_k_gbnn (int nat, cdp xyz, double lrcut, double srcut, int *nnsas,
+              int *nnlists)
+{
+  double *w = gb_soa (nat, xyz, nat);
+  const int n = K->gbnn (nat, w, w + nat, w + 2 * nat, lrcut * lrcut,
+                         srcut * srcut, nnsas, nnlists, w + 3 * nat);
+  free (w);
+  return n;
+}
+
+/* The Born radii and their derivatives brdr(3, nat, nat); returns 1 if the
+   Fortran routine would read r1 undefined (see gbpsi_body), else 0 */
+int
+gfnff_k_gbpsi (int nat, cdp xyz, double lrcut, cdp rho, cdp vdwr, cdp svdw,
+               double c1, double alp, double bet, double gam, dp brad,
+               dp brdr)
+{
+  double *w = gb_soa (nat, xyz, gbpsi_ndouble (nat));
+  const int undef
+    = K->gbpsi (nat, w, w + nat, w + 2 * nat, lrcut * lrcut, rho, vdwr, svdw,
+                c1, alp, bet, gam, brad, brdr, w + 3 * nat);
+  free (w);
+  return undef;
+}
+
+/* The Born matrix amat(nat, nat) of the P16 kernel, all of it */
+void
+gfnff_k_gbmat (int nat, cdp xyz, double keps, cdp brad, double zo16,
+               dp amat)
+{
+  double *w = gb_soa (nat, xyz, nat);
+  K->gbmat (nat, w, w + nat, w + 2 * nat, keps, brad, zo16, amat,
+            w + 3 * nat);
+  free (w);
+}
+
+/* The Born energy of the P16 kernel (returned), its gradient without the
+   derivatives of the Born radii (added to grad(3, nat)), and dEdbr */
+double
+gfnff_k_gbgrad (int nat, cdp xyz, cdp q, double keps, cdp brad, double zeta,
+                double zo16, dp grad, dp dedbr)
+{
+  double *w = gb_soa (nat, xyz, 6 * (size_t) nat);
+  const double e = K->gbgrad (nat, w, w + nat, w + 2 * nat, q, keps, brad,
+                              zeta, zo16, grad, dedbr, w + 3 * nat);
+  free (w);
+  return e;
+}
+
+/* The hydrogen-bond energy (returned) and its gradient (added to grad) */
+double
+gfnff_k_gbhb (int nat, cdp q, cdp hbw, cdp dhbdw, cdp dsdrt, dp grad)
+{
+  return K->gbhb (nat, q, hbw, dhbdw, dsdrt, grad);
 }

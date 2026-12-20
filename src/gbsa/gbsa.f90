@@ -183,6 +183,10 @@ module gfnff_solvation_solv_gbsa
       !> Interaction matrix
       real(wp), allocatable :: bornMat(:, :)
 
+      !> Coordinates of the last update, with the kernels of gfnff_kernels.c (which
+      !> make neither ddpair nor nnlistr: see update_kernels)
+      real(wp), allocatable :: xyzk(:, :)
+
    contains
 
       !> Update coordinates and internal state
@@ -434,6 +438,11 @@ subroutine update(self, num, xyz)
    !> Cartesian coordinates
    real(wp), intent(in) :: xyz(:, :)
 
+   if (useKernels(self)) then
+      call update_kernels(self, xyz)
+      return
+   end if
+
    ! initialize the neighbor list
    call update_nnlist_gbsa(self%nat, self%ntpair, self%ppind, xyz, &
       & self%lrcut, self%srcut, self%nnsas, self%nnlists, self%nnrad, &
@@ -471,6 +480,82 @@ subroutine update(self, num, xyz)
    call self%addBornMatrix(num, xyz, self%bornMat)
 
 end subroutine update
+
+
+!> Whether update and addGradient use the kernels of gfnff_kernels.c: for the P16
+!> kernel without salt, unless GFNFF_SOLV=fortran is set.
+logical function useKernels(self)
+   use gfnff_vecmath, only : gfnff_k_solv
+   class(TBorn), intent(in) :: self
+   useKernels = self%kernel == gbKernel%p16 .and. .not.self%lsalt .and. gfnff_k_solv() /= 0
+end function useKernels
+
+
+!> update with the kernels of gfnff_kernels.c: the same numbers, except that the pair
+!> data ddpair and the list nnlistr are not made (nothing else reads them: the kernels
+!> compute the pairs from the coordinates, which are kept for addGradient)
+subroutine update_kernels(self, xyz)
+   use gfnff_solvation_solv_born, only : alp, bet, gam
+   use gfnff_solvation_solv_kernel, only : zetaP16o16
+   use gfnff_vecmath, only : gfnff_k_gbnn, gfnff_k_gbpsi, gfnff_k_gbmat
+
+   !> Instance of the solvation model
+   class(TBorn), intent(inout) :: self
+
+   !> Cartesian coordinates
+   real(wp), intent(in) :: xyz(:, :)
+
+   integer :: iat
+
+   self%xyzk = xyz(:, :self%nat)
+
+   self%nnrad = gfnff_k_gbnn(self%nat, xyz, self%lrcut, self%srcut, &
+      & self%nnsas, self%nnlists)
+
+   if (gfnff_k_gbpsi(self%nat, xyz, self%lrcut, self%rho, self%vdwr, &
+      & self%svdw, self%bornScale, alp, bet, gam, self%brad, self%brdr) /= 0) then
+      ! compute_psi reads r1 undefined here (only with unphysical radii or
+      ! geometries): leave it to the Fortran routines
+      call update_nnlist_gbsa(self%nat, self%ntpair, self%ppind, xyz, &
+         & self%lrcut, self%srcut, self%nnsas, self%nnlists, self%nnrad, &
+         & self%nnlistr, self%ddpair, .false.)
+      call compute_bornr(self%nat, self%nnrad, self%nnlistr, self%ddpair, &
+         & self%vdwr, self%rho, self%svdw, self%bornScale, self%brad, self%brdr)
+   end if
+
+   ! compute solvent accessible surface and its derivatives
+   call compute_numsa(self%nat, self%nnsas, self%nnlists, xyz, self%vdwsa, &
+      & self%wrp, self%trj2, self%angWeight, self%angGrid, &
+      & self%sasa, self%dsdrt)
+
+   ! contract surface gradient
+   call gemv(self%dsdrt, self%gamsasa, self%dsdr)
+   self%gsasa = dot(self%sasa, self%gamsasa)
+
+   ! compute the HB term
+   if (self%lhb) then
+      call compute_fhb(self%nat, self%hbmag, self%vdwsa, self%sasa, &
+         & self%hbw, self%dhbdw)
+   end if
+
+   if (self%alpbet > 0.0_wp) then
+      call getADet(self%nat, xyz, self%vdwr, self%aDet)
+   end if
+
+   ! the Born matrix as addBornMatrix makes it from zero
+   call gfnff_k_gbmat(self%nat, xyz, self%keps, self%brad, zetaP16o16, &
+      & self%bornMat)
+   if (self%lhb) then
+      do iat = 1, self%nat
+         self%bornMat(iat, iat) = self%bornMat(iat, iat) + 2*self%hbw(iat)
+      enddo
+   endif
+   if (self%alpbet > 0.0_wp) then
+      self%bornMat(:self%nat, :self%nat) = self%bornMat(:self%nat, :self%nat) &
+         & + self%keps * self%alpbet / self%aDet
+   end if
+
+end subroutine update_kernels
 
 
 subroutine addBornMatrix(self, num, xyz, bornMat)
@@ -617,6 +702,8 @@ end subroutine getEnergyParts
 
 !> Calculate derivatives of solvation energy
 subroutine addGradient(self, num, xyz, qat, qsh, gradient)
+   use gfnff_solvation_solv_kernel, only : zetaP16, zetaP16o16
+   use gfnff_vecmath, only : gfnff_k_gbgrad, gfnff_k_gbhb
 
    !> Error source
    character(len=*), parameter :: source = 'solv_gbsa_addGradient'
@@ -640,6 +727,7 @@ subroutine addGradient(self, num, xyz, qat, qsh, gradient)
    real(wp), intent(inout) :: gradient(:, :)
 
    real(wp) :: gborn, ghb
+   real(wp), allocatable :: dEdbr(:)
 
    select case(self%kernel)
    case(gbKernel%still)
@@ -652,15 +740,27 @@ subroutine addGradient(self, num, xyz, qat, qsh, gradient)
             & qat, self%keps, self%brad, self%brdr, gborn, gradient)
       end if
    case(gbKernel%p16)
-      call addGradientP16(self%nat, self%ntpair, self%ppind, self%ddpair, &
-         & qat, self%keps, self%brad, self%brdr, gborn, gradient)
+      if (useKernels(self)) then
+         allocate(dEdbr(self%nat))
+         gborn = gfnff_k_gbgrad(self%nat, self%xyzk, qat, self%keps, self%brad, &
+            & zetaP16, zetaP16o16, gradient, dEdbr)
+         call gemv(self%brdr, dEdbr, gradient, beta=1.0_wp)
+      else
+         call addGradientP16(self%nat, self%ntpair, self%ppind, self%ddpair, &
+            & qat, self%keps, self%brad, self%brdr, gborn, gradient)
+      end if
    end select
 
    gradient = gradient + self%dsdr
 
    if (self%lhb) then
-      call addGradientHBond(self%nat, self%at, qat, self%hbw, self%dhbdw, &
-         & self%dsdrt, ghb, gradient)
+      if (useKernels(self)) then
+         ghb = gfnff_k_gbhb(self%nat, qat, self%hbw, self%dhbdw, self%dsdrt, &
+            & gradient)
+      else
+         call addGradientHBond(self%nat, self%at, qat, self%hbw, self%dhbdw, &
+            & self%dsdrt, ghb, gradient)
+      end if
    else
       ghb = 0.0_wp
    endif
