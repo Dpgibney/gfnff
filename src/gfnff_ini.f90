@@ -813,7 +813,8 @@ contains  !> MODULE PROCEDURES START HERE
     end do
     do i = 1,nat
       nn = topo%nb(1,i)
-      topo%hbaci(i) = param%xhaci(at(i))
+      ! Base acidities were set in the loop above; resetting topo%hbaci(i) here
+      ! dropped the amide-H factor of an N listed after its H (upstream #10).
       ! AmideH:
       if (amideH(nat,at,hyb,topo%nb,piadr2,i)) topo%hbaci(nn) = topo%hbaci(nn)*0.80
     end do
