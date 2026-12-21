@@ -651,8 +651,10 @@ contains  !> MODULE PROCEDURES START HERE
       end if
       if (at(i) .eq. 7) then
         ff = -0.13 ! N
-        if (piadr(i) .ne. 0) ff = -0.14
-        if (amide(nat,at,hyb,topo%nb,piadr,i)) ff = -0.16
+        ! piadr is still the compact list of pi atoms here (it becomes atom-indexed
+        ! further down); piadr2 is indexed by atom (upstream #13).
+        if (piadr2(i) .ne. 0) ff = -0.14
+        if (amide(nat,at,hyb,topo%nb,piadr2,i)) ff = -0.16
       end if
       if (at(i) .eq. 8) then
         ff = -0.15 ! O
